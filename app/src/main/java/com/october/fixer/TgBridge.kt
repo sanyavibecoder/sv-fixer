@@ -52,6 +52,12 @@ class TgBridge(
     private val pool = ThreadPoolExecutor(0, MAX_CLIENTS * 2, 20L, TimeUnit.SECONDS, SynchronousQueue())
     private val replyTimers = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
     @Volatile private var closed = false
+    private val validHandshakes = java.util.concurrent.atomic.LongAdder()
+    private val bytesToClient = java.util.concurrent.atomic.LongAdder()
+
+    internal data class Traffic(val handshakes: Long, val bytesToClient: Long)
+
+    internal fun traffic() = Traffic(validHandshakes.sum(), bytesToClient.sum())
 
     /** Client and WebSocket sockets in use: interrupting the pool does not wake a blocked socket read. */
     private val open = ConcurrentHashMap.newKeySet<Closeable>()
@@ -135,6 +141,7 @@ class TgBridge(
                 Log.w(TAG, "tg: dc=$dc not supported")
                 return
             }
+            validHandshakes.increment()
 
             // Telegram side: plain obfuscated2 under our own random header carrying the same DC
             val relay = relayInit(d, dc)
@@ -142,7 +149,7 @@ class TgBridge(
             val rrev = relay.copyOfRange(8, 56).reversedArray()
             val tgDec = ctr(rrev.copyOfRange(0, 32), rrev.copyOfRange(32, 48))
 
-            // preferred: the Worker at tg.<domain>, which reaches the DC over plain
+            // preferred: the Worker at tg.<domain> (worker/cloudflare-worker.js), which reaches the DC over plain
             // TCP; the kws<dc> records' /apiws on the DC IP left large requests unanswered
             val host = workerHost(domain)
             var viaWorker = true
@@ -206,6 +213,7 @@ class TgBridge(
                         if (o.size != p.size) Log.w(TAG, "tg: dc=$dc CTR held back ${p.size - o.size}B")
                         firstReply.complete("ok")
                         out.write(o)
+                        bytesToClient.add(o.size.toLong())
                         down.addAndGet(p.size.toLong())
                     }
                 } catch (e: Exception) {
@@ -621,7 +629,10 @@ class TgBridge(
         /** Fresh 16-byte proxy secret, hex-encoded for storage. */
         fun newSecret(): String = ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
 
-        fun parseSecret(hex: String): ByteArray = ByteArray(hex.length / 2) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        fun parseSecret(hex: String): ByteArray {
+            require(hex.length == 32 && hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' })
+            return ByteArray(16) { hex.substring(it * 2, it * 2 + 2).toInt(16).toByte() }
+        }
     }
 
     internal class RelayHttpException(val status: Int?) : java.io.IOException("WebSocket HTTP ${status ?: "invalid"}")

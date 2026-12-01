@@ -10,45 +10,67 @@
         android:id="@+id/updateTitle"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:ellipsize="end"
         android:fontFamily="@font/unbounded_medium"
-        android:text="Вышло обновление"
+        android:maxLines="3"
         android:textColor="@color/text_primary"
         android:textSize="18sp" />
 
-    <TextView
-        android:id="@+id/updateNotes"
-        android:layout_width="wrap_content"
+    <ScrollView
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginTop="6dp"
-        android:lineSpacingExtra="2dp"
-        android:textColor="@color/text_secondary"
-        android:textSize="14sp" />
+        android:layout_weight="1">
+
+        <TextView
+            android:id="@+id/updateNotes"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:lineSpacingExtra="2dp"
+            android:textColor="@color/text_secondary"
+            android:textSize="14sp" />
+    </ScrollView>
+
+    <ProgressBar
+        android:id="@+id/updateProgress"
+        style="?android:attr/progressBarStyleHorizontal"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="18dp"
+        android:indeterminateTint="@color/accent"
+        android:max="100"
+        android:progressTint="@color/accent"
+        android:visibility="gone" />
 
     <TextView
         android:id="@+id/updateGo"
         android:layout_width="match_parent"
-        android:layout_height="52dp"
+        android:layout_height="wrap_content"
         android:layout_marginTop="22dp"
         android:background="@drawable/btn_primary"
         android:clickable="true"
         android:focusable="true"
         android:fontFamily="@font/inter_medium"
         android:gravity="center"
-        android:text="Обновить"
+        android:minHeight="52dp"
+        android:paddingVertical="8dp"
+        android:text="@string/update_go"
         android:textColor="#FFFFFF"
         android:textSize="16sp" />
 
     <TextView
         android:id="@+id/updateLater"
         android:layout_width="match_parent"
-        android:layout_height="46dp"
+        android:layout_height="wrap_content"
         android:layout_marginTop="8dp"
         android:background="@drawable/btn_ghost"
         android:clickable="true"
         android:focusable="true"
         android:fontFamily="@font/inter_medium"
         android:gravity="center"
-        android:text="Позже"
+        android:minHeight="46dp"
+        android:paddingVertical="8dp"
+        android:text="@string/update_later"
         android:textColor="@color/text_secondary"
         android:textSize="15sp" />
 </LinearLayout>

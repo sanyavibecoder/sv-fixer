@@ -217,6 +217,19 @@ class PacketUtilsTest {
         assertFalse(PacketUtils.isTcpTo(ByteArray(60).also { it[0] = 0x60; it[6] = 6 }, 60, dns, 53))
     }
 
+    @Test fun identifiesOnlyCompleteInitialTcp443Packets() {
+        val syn = ByteArray(44)
+        syn[0] = 0x46; syn[3] = 44; syn[9] = 6
+        syn[26] = 1; syn[27] = 187.toByte()
+        syn[36] = 0x50; syn[37] = 2
+        assertTrue(PacketUtils.isTcp443Syn(syn, syn.size))
+        assertTrue(PacketUtils.isTcp443Syn(syn.copyOf().also { it[37] = 0xC2.toByte() }, syn.size))
+        assertFalse(PacketUtils.isTcp443Syn(syn.copyOf().also { it[37] = 0x12 }, syn.size))
+        assertFalse(PacketUtils.isTcp443Syn(syn.copyOf().also { it[27] = 0 }, syn.size))
+        assertFalse(PacketUtils.isTcp443Syn(syn.copyOf().also { it[6] = 0x20 }, syn.size))
+        assertFalse(PacketUtils.isTcp443Syn(syn, syn.size - 1))
+    }
+
     private fun udpPacket(v6: Boolean, proto: Int, dport: Int, frag: Int = 0): ByteArray {
         val hl = if (v6) 40 else 20
         val p = ByteArray(hl + 8 + 20)
@@ -265,5 +278,37 @@ class PacketUtilsTest {
         assertNull(PacketUtils.firstIpv4Udp443Fragment(fragment, 27))
         val otherPort = udpPacket(false, 17, 444, frag = 0x2000)
         assertNull(PacketUtils.firstIpv4Udp443Fragment(otherPort, otherPort.size))
+    }
+
+    @Test
+    fun udp443UnreachableReversesAddressesAndQuotesTheOriginalUdpHeader() {
+        for (fragment in listOf(0, 0x2000)) {
+            val packet = udpPacket(false, 17, 443, frag = fragment)
+            byteArrayOf(10, 111, 0, 1, 192.toByte(), 0, 2, 3).copyInto(packet, 12)
+            val reply = PacketUtils.udp443Unreachable(packet, packet.size)!!
+
+            assertEquals(56, reply.size)
+            assertEquals(reply.size, port(reply, 2))
+            assertEquals(1, reply[9].toInt())
+            assertArrayEquals(packet.copyOfRange(16, 20), reply.copyOfRange(12, 16))
+            assertArrayEquals(packet.copyOfRange(12, 16), reply.copyOfRange(16, 20))
+            assertEquals(0, PacketUtils.checksum(reply, 0, 20))
+            assertEquals(3, reply[20].toInt())
+            assertEquals(3, reply[21].toInt())
+            assertEquals(0, PacketUtils.checksum(reply, 20, reply.size - 20))
+            assertArrayEquals(packet.copyOfRange(0, 28), reply.copyOfRange(28, reply.size))
+        }
+    }
+
+    @Test
+    fun udp443UnreachableIgnoresNonIpv4Udp443AndUnquotablePackets() {
+        val packet = udpPacket(false, 17, 443)
+        assertNull(PacketUtils.udp443Unreachable(packet, 27))
+        assertNull(PacketUtils.udp443Unreachable(udpPacket(true, 17, 443), 68))
+        assertNull(PacketUtils.udp443Unreachable(udpPacket(false, 6, 443), 48))
+        assertNull(PacketUtils.udp443Unreachable(udpPacket(false, 17, 53), 48))
+        assertNull(PacketUtils.udp443Unreachable(udpPacket(false, 17, 443, frag = 0x2001), 48))
+        packet[16] = 224.toByte()
+        assertNull(PacketUtils.udp443Unreachable(packet, packet.size))
     }
 }

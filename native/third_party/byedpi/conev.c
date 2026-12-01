@@ -5,6 +5,9 @@
 #include <limits.h>
 #include <assert.h>
 #include "error.h"
+#ifdef FIXER_YOUTUBE_STATS
+#include "video-response.h"
+#endif
 
 
 struct poolhd *init_pool(int count)
@@ -87,6 +90,9 @@ void del_event(struct poolhd *pool, struct eval *val)
     if (val->fd == -1) {
         return;
     }
+    #ifdef FIXER_YOUTUBE_STATS
+    video_response_forget(pool, val);
+    #endif
     #ifdef NOEPOLL
     assert(val->fd == pool->pevents[val->index].fd);
     #else
@@ -110,6 +116,10 @@ void del_event(struct poolhd *pool, struct eval *val)
         free(val->host);
         val->host = 0;
     }
+    #ifdef FIXER_YOUTUBE_STATS
+    free(val->youtube_hello);
+    val->youtube_hello = 0;
+    #endif
     close(val->fd);
     val->fd = -1;
     val->mod_iter = pool->iters;
@@ -346,17 +356,20 @@ struct buffer *buff_pop(struct poolhd *pool, size_t size)
         pool->root_buff = buff->next;
         pool->buff_count--;
     }
-    else {
-        buff = malloc(sizeof(struct buffer) + size);
-        if (!buff) {
-            uniperror("malloc");
+    if (!buff || buff->capacity < size) {
+        struct buffer *resized = realloc(buff, sizeof(struct buffer) + size);
+        if (!resized) {
+            uniperror("realloc");
+            buff_push(pool, buff);
             return 0;
         }
         LOG(LOG_S, "alloc new buffer\n");
-        
+
+        buff = resized;
         memset(buff, 0, sizeof(struct buffer));
-        buff->size = size;
+        buff->capacity = size;
     }
+    buff->size = size;
     return buff;
 }
 

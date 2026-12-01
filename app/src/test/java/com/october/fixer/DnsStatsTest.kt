@@ -10,6 +10,16 @@ import org.junit.Test
 class DnsStatsTest {
     @Before fun clear() = DnsStats.reset()
 
+    @Test fun repliesFromAnEarlierTunnelSessionDoNotPolluteCurrentStats() {
+        val old = DnsStats.startSession()
+        val current = DnsStats.startSession()
+        old.hit("youtube_video", "doh_g1", "timeout", 3000)
+        old.count("tun_dns")
+        current.hit("youtube_api", "cache", "ok", 0)
+        assertEquals(listOf("dns.youtube_api.cache.ok=1/avg0"), DnsStats.dnsLines())
+        assertTrue(DnsStats.lines(System.currentTimeMillis()).contains("tun.tun_dns=0"))
+    }
+
     @Test fun targetsAreAFixedSetOfHosts() {
         assertEquals("rbx_t", DnsStats.target("t3.rbxcdn.com"))
         assertEquals("rbx_tr", DnsStats.target("tr.rbxcdn.com"))
@@ -20,8 +30,10 @@ class DnsStatsTest {
         assertEquals("rbx_web", DnsStats.target("www.roblox.com"))
         assertEquals("clash", DnsStats.target("game.clashroyaleapp.com"))
         assertEquals("brawl", DnsStats.target("game.brawlstarsgame.com"))
-        assertEquals("youtube", DnsStats.target("www.youtube.com"))
-        assertEquals("youtube", DnsStats.target("rr3---sn-abc.googlevideo.com"))
+        assertEquals("youtube_web", DnsStats.target("www.youtube.com"))
+        assertEquals("youtube_api", DnsStats.target("youtubei.googleapis.com"))
+        assertEquals("youtube_video", DnsStats.target("rr3---sn-abc.googlevideo.com"))
+        assertEquals("youtube_images", DnsStats.target("i.ytimg.com"))
         assertNull(DnsStats.target("evilrbxcdn.com"))
         assertNull(DnsStats.target("tx.rbxcdn.com"))
         assertNull(DnsStats.target("t33.rbxcdn.com"))
@@ -81,20 +93,23 @@ class DnsStatsTest {
     }
 
     @Test fun linesFitTheReportGrammarAndStayCompact() {
-        val targets = listOf("rbx_tr", "rbx_t", "rbx_c", "rbx_images", "rbx_thumbnails", "rbx_apis", "rbx_web", "clash", "brawl", "youtube")
+        val targets = listOf(
+            "rbx_tr", "rbx_t", "rbx_c", "rbx_images", "rbx_thumbnails", "rbx_apis", "rbx_web", "clash", "brawl",
+            "youtube_api", "youtube_video", "youtube_web", "youtube_images",
+        )
         val upstreams = listOf("cache", "system", "dot_nulls", "dot_xbox", "doh_g1", "doh_g2", "doh_cf1", "doh_cf2", "udp_q1", "udp_q2", "udp_g")
         val outcomes = listOf("ok", "empty", "timeout", "error", "servfail", "nxdomain")
         for (t in targets) for (u in upstreams) for (o in outcomes) DnsStats.hit(t, u, o, 60_000)
-        repeat(5) { DnsStats.hit("youtube", "udp_g", "servfail", 3) } // the busiest row must survive the cut
+        repeat(5) { DnsStats.hit("youtube_video", "udp_g", "servfail", 3) } // the busiest row must survive the cut
         val lines = DnsStats.lines(System.currentTimeMillis())
         assertTrue(lines.all { ReportFormat.LINE.matches(it) })
         val dns = lines.filter { it.startsWith("dns.") }
         assertEquals(24, dns.size)
         assertEquals(dns.sorted(), dns)
-        assertTrue(dns.contains("dns.youtube.udp_g.servfail=6/avg10002"))
+        assertTrue(dns.contains("dns.youtube_video.udp_g.servfail=6/avg10002"))
         // tun.* comes first: a report cut by its size limit loses dns rows, not these
-        assertTrue(lines.take(10).all { it.startsWith("tun.") })
-        assertEquals(dns, lines.drop(10))
+        assertTrue(lines.dropLast(dns.size).all { it.startsWith("tun.") })
+        assertEquals(dns, lines.takeLast(dns.size))
     }
 
     @Test fun clashRelayCountersAppearOnlyWhenNonZero() {

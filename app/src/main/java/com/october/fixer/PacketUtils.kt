@@ -93,28 +93,28 @@ object PacketUtils {
      * How long a reply may be cached: the smallest answer TTL, clamped to 30..600 s.
      * A reply without answers (or one whose records cannot be read) lives 30 s.
      */
-    fun cacheTtlMs(resp: ByteArray): Long {
-        val min = 30_000L
-        val max = 600_000L
-        if (resp.size < 12) return min
+    fun cacheTtlMs(resp: ByteArray): Long = answerTtlMs(resp)?.coerceIn(30_000L, 600_000L) ?: 30_000L
+
+    /** Minimum TTL on the wire, including zero. Missing or unreadable answers have no usable TTL. */
+    internal fun answerTtlMs(resp: ByteArray): Long? {
+        if (resp.size < 12) return null
         var pos = 12
         repeat(u16(resp, 4)) {
             pos = skipName(resp, pos)
-            if (pos < 0) return min
+            if (pos < 0) return null
             pos += 4
         }
         var ttl = Long.MAX_VALUE
         val answers = u16(resp, 6)
         repeat(answers) {
             pos = skipName(resp, pos)
-            if (pos < 0 || pos + 10 > resp.size) return min
+            if (pos < 0 || pos + 10 > resp.size) return null
             val seconds = (u16(resp, pos + 4).toLong() shl 16) or u16(resp, pos + 6).toLong()
             ttl = minOf(ttl, seconds)
             pos += 10 + u16(resp, pos + 8)
-            if (pos > resp.size) return min
+            if (pos > resp.size) return null
         }
-        if (answers == 0) return min
-        return (ttl * 1000).coerceIn(min, max)
+        return if (answers == 0) null else ttl * 1000
     }
 
     /** Position after the name at [from] (labels or a compression pointer), or -1 if it runs off the packet. */
@@ -163,6 +163,29 @@ object PacketUtils {
         return UdpEndpoints(p.copyOfRange(12, 16), u16(p, ihl), p.copyOfRange(16, 20), 443)
     }
 
+    /** Return an IPv4 ICMP Port Unreachable quoting the original IP header and UDP header. */
+    internal fun udp443Unreachable(p: ByteArray, len: Int): ByteArray? {
+        if (len < 28 || u8(p[0]) shr 4 != 4 || u8(p[9]) != 17 || u16(p, 6) and 0x1FFF != 0) return null
+        if (u8(p[16]) >= 224) return null
+        val headerLength = (u8(p[0]) and 0xF) * 4
+        val quotedLength = headerLength + 8
+        if (headerLength < 20 || minOf(len, u16(p, 2)) < quotedLength || u16(p, headerLength + 2) != 443) return null
+
+        val reply = ByteArray(28 + quotedLength)
+        reply[0] = 0x45
+        put16(reply, 2, reply.size)
+        reply[8] = 64
+        reply[9] = 1 // ICMP
+        p.copyInto(reply, 12, 16, 20)
+        p.copyInto(reply, 16, 12, 16)
+        put16(reply, 10, checksum(reply, 0, 20))
+        reply[20] = 3 // Destination Unreachable
+        reply[21] = 3 // Port Unreachable
+        p.copyInto(reply, 28, 0, quotedLength)
+        put16(reply, 22, checksum(reply, 20, reply.size - 20))
+        return reply
+    }
+
     /** True for an IPv4 TCP packet to [addr]:[port]. */
     fun isTcpTo(p: ByteArray, len: Int, addr: ByteArray, port: Int): Boolean {
         if (len < 40 || u8(p[0]) shr 4 != 4 || u8(p[9]) != 6) return false
@@ -170,6 +193,17 @@ object PacketUtils {
         if (ihl < 20 || len < ihl + 4) return false
         for (i in 0 until 4) if (p[16 + i] != addr[i]) return false
         return u16(p, ihl + 2) == port
+    }
+
+    /** True for the start of an outgoing IPv4 TCP/443 handshake, including SYN retransmits. */
+    internal fun isTcp443Syn(p: ByteArray, len: Int): Boolean {
+        if (len < 40 || u8(p[0]) shr 4 != 4 || u8(p[9]) != 6 || u16(p, 6) and 0x3FFF != 0) return false
+        val ihl = (u8(p[0]) and 0xF) * 4
+        val end = minOf(len, u16(p, 2))
+        if (ihl < 20 || end < ihl + 20) return false
+        val tcpLength = (u8(p[ihl + 12]) shr 4) * 4
+        return tcpLength >= 20 && end >= ihl + tcpLength && u16(p, ihl + 2) == 443 &&
+            u8(p[ihl + 13]) and 0x17 == 0x02
     }
 
     private fun udp(p: ByteArray, ver: Int, src: ByteArray, dst: ByteArray, off: Int, end: Int): UdpDns? {

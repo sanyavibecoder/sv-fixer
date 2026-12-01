@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.util.Log
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -106,7 +107,14 @@ internal object DnsPolicy {
             labels.toByteArray() + byteArrayOf(0, 0, 1, 0, 1)
     }
 
-    fun ipv4Answers(query: ByteArray, reply: ByteArray): List<InetAddress> {
+    fun ipv4Answers(query: ByteArray, reply: ByteArray): List<InetAddress> = addressAnswers(query, reply, 1)
+
+    fun addressAnswers(query: ByteArray, reply: ByteArray, type: Int): List<InetAddress> {
+        val addressLength = when (type) {
+            1 -> 4
+            28 -> 16
+            else -> return emptyList()
+        }
         if (!usable(query, reply) || rcode(reply) != 0) return emptyList()
         val addresses = ArrayList<InetAddress>()
         var offset = skipName(reply, 12) + 4
@@ -116,8 +124,8 @@ internal object DnsPolicy {
             val length = number(reply, offset + 8)
             val start = offset + 10
             if (start + length > reply.size) return emptyList()
-            if (number(reply, offset) == 1 && number(reply, offset + 2) == 1 && length == 4) {
-                addresses.add(InetAddress.getByAddress(reply.copyOfRange(start, start + 4)))
+            if (number(reply, offset) == type && number(reply, offset + 2) == 1 && length == addressLength) {
+                addresses.add(InetAddress.getByAddress(reply.copyOfRange(start, start + length)))
             }
             offset = start + length
         }
@@ -152,6 +160,20 @@ internal class DnsNetwork(val network: Network?) {
     private var endpoints = emptyList<Resolver>()
     private var expiresAt = 0L
     private val executor = Executor { it.run() }
+    private data class ApiAddress(val address: Inet4Address, val expires: Long)
+    @Volatile private var apiAddress: ApiAddress? = null
+
+    fun rememberYoutubeApiReply(query: ByteArray, reply: ByteArray, lookupStarted: Long, fromCache: Boolean) {
+        // Cached replies retain their wire TTL. Only a fresh lookup may extend this deadline.
+        if (fromCache || DnsPolicy.rcode(reply) != 0) return
+        val ttl = PacketUtils.answerTtlMs(reply)?.coerceAtMost(600_000L) ?: 0L
+        apiAddress = DnsPolicy.ipv4Answers(query, reply).filterIsInstance<Inet4Address>().firstOrNull {
+            !it.isAnyLocalAddress && !it.isLoopbackAddress && !it.isLinkLocalAddress &&
+                !it.isSiteLocalAddress && !it.isMulticastAddress
+        }?.takeIf { ttl > 0 }?.let { ApiAddress(it, lookupStarted + ttl) }
+    }
+
+    fun recentYoutubeApiAddress(now: Long): Inet4Address? = apiAddress?.takeIf { now < it.expires }?.address
 
     /** The game DNS source that won on this network less than 10 minutes ago, or null. */
     fun gameWinner(): String? = gameWin?.takeIf { SystemClock.elapsedRealtime() < it.second }?.first

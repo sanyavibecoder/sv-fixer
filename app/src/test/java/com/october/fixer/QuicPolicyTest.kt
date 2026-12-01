@@ -10,11 +10,12 @@ class QuicPolicyTest {
             10100 to QuicPolicy.Route.ROBLOX,
             10101 to QuicPolicy.Route.TCP_FALLBACK,
             10102 to QuicPolicy.Route.UNKNOWN,
+            10103 to QuicPolicy.Route.YOUTUBE_FALLBACK,
             -1 to QuicPolicy.Route.UNKNOWN,
         )
         for ((uid, route) in expected) {
             // If apps share a UID, keep Roblox connectivity.
-            val policy = QuicPolicy(10100, setOf(10100, 10101), { 0 }) { source, destination ->
+            val policy = QuicPolicy(10100, setOf(10100, 10101, 10103), { 0 }, setOf(10100, 10103)) { source, destination ->
                 assertEquals("10.111.0.1", source.address.hostAddress)
                 assertEquals(50000, source.port)
                 assertEquals("192.0.2.3", destination.address.hostAddress)

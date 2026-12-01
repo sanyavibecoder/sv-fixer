@@ -15,13 +15,14 @@ import android.provider.Settings
 import java.net.HttpURLConnection
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.Socket
 import java.net.URL
 import java.util.Locale
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /** Fixed-field, bounded diagnostics. No exception text, addresses, user URLs, or log capture. */
 object Diagnostics {
@@ -35,6 +36,7 @@ object Diagnostics {
     private const val KEY_VPN_AT = "vpn_at"
     private const val MAX_EVENTS = 16
     private val executor = Executors.newSingleThreadExecutor()
+    private val serviceProbeExecutor = Executors.newSingleThreadExecutor()
     private val vpnStages = setOf(
         "vpn_request", "vpn_foreground", "vpn_establish", "byedpi_start", "tunnel_start", "network_watch",
         "vpn_running", "vpn_revoked", "service_killed", "tunnel_died", "byedpi_died",
@@ -142,49 +144,109 @@ object Diagnostics {
      * preferring DoH. Runs outside the VPN in at most [PROBE_THREADS] threads and is cut off after [PROBE_BUDGET_MS].
      * Addresses are used in memory only and never reach the report, logs or prefs.
      */
-    @JvmStatic fun runProbes(context: Context, callback: (String) -> Unit) {
-        if (!probesActive.compareAndSet(false, true)) return // a run is already going: a second press does nothing
+    fun runProbes(context: Context) {
+        val progress = ConcurrentHashMap<String, String>()
+        if (!probesActive.compareAndSet(null, progress)) return
+        val app = context.applicationContext
         executor.execute {
-          try {
-            val network = NetworkFacts.physicalNetwork(context)
-            val deadline = SystemClock.elapsedRealtime() + PROBE_BUDGET_MS
-            val pool = Executors.newFixedThreadPool(PROBE_THREADS)
-            val started = java.util.concurrent.atomic.AtomicIntegerArray(PROBE_HOSTS.size)
-            val lines = try {
-                val tasks = PROBE_HOSTS.mapIndexed { i, host -> Callable { started.set(i, 1); probeHost(host, network, deadline) } }
-                pool.invokeAll(tasks, PROBE_BUDGET_MS, TimeUnit.MILLISECONDS).flatMapIndexed { i, f ->
-                    try { f.get() } catch (_: Exception) { fallbackLines(PROBE_HOSTS[i], started.get(i) == 1) }
-                }
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                PROBE_HOSTS.flatMapIndexed { i, host -> fallbackLines(host, started.get(i) == 1) }
+            try {
+                val network = NetworkFacts.physicalNetwork(app)
+                val lines = if (network != null) collectProbes(network, progress, PROBE_HOSTS) else noNetworkProbes(PROBE_HOSTS)
+                app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                    .putString(KEY_PROBES, lines.joinToString("\n").take(2048))
+                    .putLong(KEY_PROBES_AT, System.currentTimeMillis()).apply()
             } finally {
-                pool.shutdownNow()
+                probesActive.set(null)
             }
-            context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putString(KEY_PROBES, lines.joinToString("\n").take(2048))
-                .putLong(KEY_PROBES_AT, System.currentTimeMillis()).apply()
-            callback(lines.joinToString("\n"))
-          } finally {
-            probesActive.set(false)
-          }
         }
     }
 
-    private val probesActive = java.util.concurrent.atomic.AtomicBoolean(false)
+    internal fun finishServiceDiagnostics(context: Context, run: ServiceDiagnosticRun) {
+        if (!run.finish()) return
+        val hosts = run.focus.hosts
+        if (hosts.isEmpty()) {
+            run.outsideProbes = listOf("probe.state=not_applicable")
+            return
+        }
+        val app = context.applicationContext
+        run.outsideProbeTask = serviceProbeExecutor.submit {
+            // Synthetic traffic starts after the observed window has closed.
+            run.collectPlayback()
+            run.collectFeed(allowProbe = true)
+            run.outsideProbes = try {
+                val network = NetworkFacts.physicalNetwork(app)
+                if (network != null) collectProbes(network, ConcurrentHashMap(), hosts) else noNetworkProbes(hosts)
+            } catch (_: RuntimeException) {
+                listOf("probe.state=error")
+            }
+        }
+    }
+
+    /** One shared budget for all services selected in the help flow. Runs on its worker thread. */
+    internal fun collectHelpProbeResults(network: Network, runs: List<ServiceDiagnosticRun>) {
+        val hosts = runs.flatMap { it.focus.hosts.withIndex() }
+            .sortedBy { it.index }.map { it.value }.distinct()
+        val results = if (hosts.isEmpty()) emptyMap() else try {
+            val measured = collectProbes(network, ConcurrentHashMap(), hosts)
+            measured.associateBy { it.substringBefore('=') }
+        } catch (_: RuntimeException) {
+            emptyMap()
+        }
+        for (run in runs) {
+            val serviceHosts = run.focus.hosts
+            run.outsideProbes = if (serviceHosts.isEmpty()) listOf("probe.state=not_applicable")
+            else serviceHosts.flatMap(::probeNames).map { results[probeKey(it)] ?: ReportFormat.line(probeKey(it), "error") }
+        }
+    }
+
+    private fun noNetworkProbes(hosts: List<String>): List<String> = hosts.flatMap { host ->
+        probeNames(host).map { ReportFormat.line(probeKey(it), "no_network") }
+    }
+
+    private fun collectProbes(network: Network, progress: ConcurrentHashMap<String, String>, hosts: List<String>): List<String> {
+        val deadline = SystemClock.elapsedRealtime() + PROBE_BUDGET_MS
+        val pool = Executors.newFixedThreadPool(PROBE_THREADS)
+        val started = ConcurrentHashMap.newKeySet<String>()
+        fun measure(name: String, probe: () -> String) {
+            if (Thread.currentThread().isInterrupted || SystemClock.elapsedRealtime() >= deadline) return
+            started.add(name)
+            val line = probe()
+            if (!Thread.currentThread().isInterrupted) progress[name] = line
+        }
+        try {
+            val tasks = hosts.map { host ->
+                Callable {
+                    measure(host) { probeIpv4(host, network, deadline) }
+                    if (host == AAAA_HOST) {
+                        measure("${host}_aaaa") { probeIpv6Dns(host, network) }
+                    }
+                }
+            }
+            pool.invokeAll(tasks, PROBE_BUDGET_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        } finally {
+            pool.shutdownNow()
+        }
+        return hosts.flatMap { host -> completeProbeLines(host, progress, started) }
+    }
+
+    private val probesActive = AtomicReference<ConcurrentHashMap<String, String>?>()
 
     /** True while a probe run is going. */
-    @JvmStatic fun probesRunning(): Boolean = probesActive.get()
+    @JvmStatic fun probesRunning(): Boolean = probesActive.get() != null
 
     internal fun latestProbeResults(context: Context): List<Pair<String, ProbeReading>> {
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val results = storedProbeLines(prefs.getString(KEY_PROBES, null))
-            .associate { it.substringBefore('=') to it.substringAfter('=') }
+        val lines = probesActive.get()?.values ?: storedProbeLines(
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(KEY_PROBES, null),
+        )
+        val results = lines.associate { it.substringBefore('=') to it.substringAfter('=') }
         return PROBE_HOSTS.flatMap { host ->
-            val names = if (host == AAAA_HOST) listOf(host, "${host}_aaaa") else listOf(host)
-            names.mapNotNull { name -> results[probeKey(name)]?.let(::parseProbeReading)?.let { name to it } }
+            probeNames(host).mapNotNull { name -> results[probeKey(name)]?.let(::parseProbeReading)?.let { name to it } }
         }
     }
+
+    internal fun probeNames(host: String) = if (host == AAAA_HOST) listOf(host, "${host}_aaaa") else listOf(host)
 
     private fun storedProbeLines(raw: String?): List<String> = raw?.lineSequence()
         ?.filter { it.startsWith("probe.") && ReportFormat.LINE.matches(it) }
@@ -192,13 +254,19 @@ object Diagnostics {
 
     private val TIMED_OUT = DnsOutcome("timeout", 0, 0)
 
-    /** Lines of a host whose task did not finish in the budget: `timeout` if it had started, `skip` if it never did. */
-    internal fun fallbackLines(host: String, started: Boolean): List<String> {
-        fun one(name: String) = if (started) probeLine(name, TIMED_OUT, TIMED_OUT, 0, 0) else ReportFormat.line(probeKey(name), "skip")
-        return listOfNotNull(one(host), if (host == AAAA_HOST) one("${host}_aaaa") else null)
+    internal fun completeProbeLines(host: String, measured: Map<String, String>, started: Set<String>): List<String> =
+        probeNames(host).map { name ->
+            measured[name] ?: if (name in started) probeLine(name, TIMED_OUT, TIMED_OUT, 0, 0)
+            else ReportFormat.line(probeKey(name), "skip")
+        }
+
+    private fun probeIpv6Dns(host: String, network: Network): String {
+        val query = DnsPolicy.addressQuery(host)
+        query[query.size - 3] = 28 // QTYPE A (1) becomes AAAA (28)
+        return probeLine("${host}_aaaa", systemQuery(network, query).first, dohQuery(network, query).first, 0, 0)
     }
 
-    private fun probeHost(host: String, network: Network?, deadline: Long): List<String> {
+    private fun probeIpv4(host: String, network: Network, deadline: Long): String {
         val query = DnsPolicy.addressQuery(host)
         val (sys, sysReply) = systemQuery(network, query)
         val (doh, dohReply) = dohQuery(network, query)
@@ -212,16 +280,11 @@ object Diagnostics {
         }
         val port = probePort(host)
         val (ok, checked) = countTcpProbes(addresses.asSequence().map { connects(network, it, port, deadline) })
-        val out = mutableListOf(probeLine(host, sys, doh, ok, addresses.size, source, connectChecked = checked))
-        if (host == AAAA_HOST) {
-            val aaaa = query.copyOf().also { it[it.size - 3] = 28 } // QTYPE A (1) becomes AAAA (28)
-            out += probeLine("${host}_aaaa", systemQuery(network, aaaa).first, dohQuery(network, aaaa).first, 0, 0)
-        }
-        return out
+        return probeLine(host, sys, doh, ok, addresses.size, source, connectChecked = checked)
     }
 
     /** One query to the system resolver on [network]: the outcome and the raw reply, if any. */
-    private fun systemQuery(network: Network?, query: ByteArray): Pair<DnsOutcome, ByteArray?> {
+    private fun systemQuery(network: Network, query: ByteArray): Pair<DnsOutcome, ByteArray?> {
         val start = SystemClock.elapsedRealtime()
         val ready = CountDownLatch(1)
         val cancel = CancellationSignal()
@@ -248,13 +311,13 @@ object Diagnostics {
     }
 
     /** One DoH POST to Google with ECS 0/0 (the real client subnet is never sent). */
-    private fun dohQuery(network: Network?, query: ByteArray): Pair<DnsOutcome, ByteArray?> {
+    private fun dohQuery(network: Network, query: ByteArray): Pair<DnsOutcome, ByteArray?> {
         val start = SystemClock.elapsedRealtime()
         var c: HttpURLConnection? = null
         fun ms() = (SystemClock.elapsedRealtime() - start).toInt()
         return try {
             val url = URL("https://8.8.8.8/dns-query")
-            c = ((network?.openConnection(url) ?: url.openConnection()) as HttpURLConnection).apply {
+            c = (network.openConnection(url) as HttpURLConnection).apply {
                 requestMethod = "POST"
                 instanceFollowRedirects = false
                 connectTimeout = DNS_TIMEOUT_MS.toInt()
@@ -303,11 +366,11 @@ object Diagnostics {
         return connected to checked
     }
 
-    private fun connects(network: Network?, address: InetAddress, port: Int, deadline: Long): Boolean? {
+    private fun connects(network: Network, address: InetAddress, port: Int, deadline: Long): Boolean? {
         val timeout = minOf(CONNECT_TIMEOUT_MS, deadline - SystemClock.elapsedRealtime()).toInt()
         if (timeout <= 0 || Thread.currentThread().isInterrupted) return null
         return try {
-            (network?.socketFactory?.createSocket() ?: Socket()).use {
+            network.socketFactory.createSocket().use {
                 it.connect(InetSocketAddress(address, port), timeout)
                 true
             }
@@ -318,11 +381,23 @@ object Diagnostics {
         }
     }
 
-    @JvmStatic fun buildReport(context: Context, vpnRunning: Boolean, vpnErrorCode: String? = null): String {
+    @JvmStatic fun buildReport(context: Context, vpnRunning: Boolean, vpnErrorCode: String? = null): String =
+        buildReport(context, vpnRunning, vpnErrorCode, null)
+
+    internal fun buildServiceReport(context: Context, run: ServiceDiagnosticRun, help: HelpReport.Section? = null): String =
+        buildReport(context, FixVpnService.running, null, run, help)
+
+    private fun buildReport(
+        context: Context,
+        vpnRunning: Boolean,
+        vpnErrorCode: String?,
+        run: ServiceDiagnosticRun?,
+        help: HelpReport.Section? = null,
+    ): String {
         val c = context.applicationContext
         val app = try { c.packageManager.getPackageInfo(c.packageName, 0) } catch (_: Exception) { null }
         val cm = c.getSystemService(ConnectivityManager::class.java)
-        val network = cm?.activeNetwork
+        val network = if (help == null) cm?.activeNetwork else help.connection.network
         val caps = network?.let { cm.getNetworkCapabilities(it) }
         val privateDns = try {
             if (Build.VERSION.SDK_INT >= 28) {
@@ -344,7 +419,7 @@ object Diagnostics {
             else -> "unavailable"
         }
         val lines = mutableListOf(
-            "report=sv_fixer_v2",
+            ReportFormat.line("report", if (run == null) "sv_fixer_v2" else "sv_fixer_service_v1"),
             ReportFormat.line("app.version", app?.versionName ?: "unknown"),
             ReportFormat.line("app.code", app?.longVersionCode ?: 0L),
             ReportFormat.line("device", "${Build.MANUFACTURER} ${Build.MODEL}"),
@@ -353,28 +428,66 @@ object Diagnostics {
             ReportFormat.line("vpn.running", vpnRunning),
             ReportFormat.line("vpn.error_code", vpnErrorCode?.takeIf { it in codes } ?: latestVpnError(events, vpnRunning)),
             ReportFormat.line("vpn.allowed_apps", FixVpnService.allowedApps),
-            ReportFormat.line("vpn.route.youtube", routeStatus(c, vpnRunning, "com.google.android.youtube", "app.revanced.android.youtube")),
-            ReportFormat.line("vpn.route.roblox", routeStatus(c, vpnRunning, FixVpnService.ROBLOX)),
-            ReportFormat.line("vpn.route.brawl", routeStatus(c, vpnRunning, FixVpnService.BRAWL_APP)),
-            ReportFormat.line("vpn.route.clash", routeStatus(c, vpnRunning, FixVpnService.CLASH_APP)),
-            ReportFormat.line("telegram.local", if (vpnRunning) FixVpnService.tgLocalCode else "off"),
-            ReportFormat.line("telegram.relay", if (vpnRunning) FixVpnService.tgRelayCode else "off"),
-            ReportFormat.line("clash.relay", if (vpnRunning) FixVpnService.clashRelayCode else "off"),
-            ReportFormat.line("relay.config", if (FixVpnService.tgDomain(c).isEmpty()) "unset" else "custom"),
-            ReportFormat.line("network.transport", transport),
-            ReportFormat.line("network.validated", caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ?: false),
-            ReportFormat.line("network.metered", cm?.isActiveNetworkMetered ?: false),
+            ReportFormat.line("network.transport", help?.connection?.transport ?: transport),
+            ReportFormat.line("network.validated", help?.connection?.validated ?: (caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) ?: false)),
+            ReportFormat.line("network.metered", if (help == null) cm?.isActiveNetworkMetered ?: false
+                else caps?.let { !it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) } ?: "unknown"),
             ReportFormat.line("private_dns", privateDns),
-            "probe.scope=outside_vpn",
+            ReportFormat.line("probe.scope", if (run?.focus?.hosts?.isEmpty() == true ||
+                (help != null && help.checks != HelpReport.Checks.ATTEMPTED)) "none" else "outside_vpn"),
         )
-        val storedProbes = storedProbeLines(prefs.getString(KEY_PROBES, null))
+        val service = run?.focus?.service
+        if (run != null) {
+            lines += ReportFormat.line("diagnostic.service", run.focus.service.key)
+            run.focus.symptom?.let { lines += ReportFormat.line("diagnostic.symptom", it.key) }
+        }
+        if (help != null) {
+            lines += ReportFormat.line("network.state", help.connection.state.name.lowercase(Locale.ROOT))
+            help.playback?.let { lines += ReportFormat.line("diagnostic.playback", it.code) }
+        }
+        if (service == null || service == DiagnosticService.YOUTUBE) {
+            lines += ReportFormat.line("vpn.route.youtube", routeStatus(c, vpnRunning, *FixVpnService.YOUTUBE_APPS.toTypedArray()))
+        }
+        if (service == null || service == DiagnosticService.ROBLOX) {
+            lines += ReportFormat.line("vpn.route.roblox", routeStatus(c, vpnRunning, FixVpnService.ROBLOX))
+        }
+        if (service == null || service == DiagnosticService.BRAWL) {
+            lines += ReportFormat.line("vpn.route.brawl", routeStatus(c, vpnRunning, FixVpnService.BRAWL_APP))
+        }
+        if (service == null || service == DiagnosticService.CLASH) {
+            lines += ReportFormat.line("vpn.route.clash", routeStatus(c, vpnRunning, FixVpnService.CLASH_APP))
+            lines += ReportFormat.line("clash.relay", if (vpnRunning) FixVpnService.clashRelayCode else "off")
+        }
+        if (service == null || service == DiagnosticService.TELEGRAM) {
+            lines += ReportFormat.line("telegram.local", if (vpnRunning) FixVpnService.tgLocalCode else "off")
+            lines += ReportFormat.line("telegram.relay", if (vpnRunning) FixVpnService.tgRelayCode else "off")
+        }
+        if (service == null || service == DiagnosticService.TELEGRAM || service == DiagnosticService.CLASH) {
+            lines += ReportFormat.line("relay.config", if (FixVpnService.tgDomain(c) == FixVpnService.DEFAULT_TG_DOMAIN) "default" else "custom")
+        }
         val now = System.currentTimeMillis()
+        val facts = NetworkFacts.lines(c, includeRoblox = service == null || service == DiagnosticService.ROBLOX)
+        if (run != null) {
+            val sample = run.sampledLines ?: help?.sampleSkip?.let { listOf(ReportFormat.line("diagnostic.tunnel_sample", it)) }.orEmpty()
+            val probes = run.outsideProbes ?: help?.let {
+                listOf(ReportFormat.line("probe.state", if (run.focus.hosts.isEmpty()) HelpReport.Checks.NOT_APPLICABLE.code else it.checks.code))
+            }.orEmpty()
+            val history = events.filter { run.focus.includesEvent(it.substringAfter(',').substringBefore(',')) }
+                .mapIndexed { i, row -> ReportFormat.event(i + 1, row, now) }
+            return ReportFormat.assemble(
+                lines + run.playbackLines + run.feedLines + sample.filterNot { it.startsWith("dns.") }, facts, probes,
+                history, emptyList(), sample.filter { it.startsWith("dns.") },
+            )
+        }
+        lines += FixVpnService.youtubeTunnelStats?.lines(SystemClock.elapsedRealtime(), vpnRunning)
+            ?: listOf("tun.youtube.session=none")
+        val storedProbes = storedProbeLines(prefs.getString(KEY_PROBES, null))
         val at = prefs.getLong(KEY_PROBES_AT, 0L)
         val probeLines = if (storedProbes.isEmpty() || at <= 0L) storedProbes
         else storedProbes + ReportFormat.line("probe.age_s", ((now - at) / 1000).coerceIn(0L, 999_999L))
         return ReportFormat.assemble(
-            lines, NetworkFacts.lines(c), probeLines,
-            events.mapIndexed { i, row -> ReportFormat.line("event.${i + 1}", row) },
+            lines, facts, probeLines,
+            events.mapIndexed { i, row -> ReportFormat.event(i + 1, row, now) },
             DnsStats.tunLines(now), DnsStats.dnsLines(),
         )
     }
@@ -403,7 +516,7 @@ object Diagnostics {
 
     private const val AAAA_HOST = "tr.rbxcdn.com"
     private const val PROBE_THREADS = 3
-    private const val PROBE_BUDGET_MS = 25_000L
+    internal const val PROBE_BUDGET_MS = 25_000L
     private const val DNS_TIMEOUT_MS = 3000L
     private const val CONNECT_TIMEOUT_MS = 2000L
     private const val MAX_CONNECT = 4
@@ -422,3 +535,4 @@ object Diagnostics {
     private val EVENT = Regex("[0-9]{13},[a-z_]{1,24},[a-z0-9_]{1,24}")
     private fun isStoredEvent(value: String): Boolean = EVENT.matches(value)
 }
+

@@ -22,6 +22,17 @@
 
 #include "desync.h"
 #include "packets.h"
+#include "youtube-stats.h"
+#ifdef FIXER_YOUTUBE_STATS
+#include "video-response.h"
+#endif
+
+#ifdef FIXER_YOUTUBE_STATS
+enum {
+    VIDEO_HANDSHAKE_UNACKED_TIMEOUT_MS = 4000,
+    VIDEO_STREAM_UNACKED_TIMEOUT_MS = 8000,
+};
+#endif
 
 
 static int set_timeout(int fd, unsigned int s)
@@ -166,6 +177,15 @@ static int reconnect(struct poolhd *pool, struct eval *val)
     assert(val->flag == FLAG_CONN);
     
     struct eval *client = val->pair;
+    struct buffer *saved = client->sq_buff;
+    if (!client->buff || client->buff->size < saved->size) {
+        struct buffer *replay = buff_pop(pool, saved->size);
+        if (!replay) {
+            return -1;
+        }
+        buff_push(pool, client->buff);
+        client->buff = replay;
+    }
     
     if (connect_hook(pool, client, &val->addr, &on_tunnel)) {
         return -1;
@@ -175,11 +195,8 @@ static int reconnect(struct poolhd *pool, struct eval *val)
     
     client->cb = &on_tunnel;
     
-    if (!client->buff) {
-        client->buff = buff_pop(pool, client->sq_buff->size);
-    }
-    client->buff->lock = client->sq_buff->lock;
-    memcpy(client->buff->data, client->sq_buff->data, client->buff->lock);
+    client->buff->lock = saved->lock;
+    memcpy(client->buff->data, saved->data, saved->lock);
     
     client->buff->offset = 0;
     client->round_sent = 0;
@@ -192,17 +209,41 @@ static bool check_host(
         struct mphdr *hosts, const char *buffer, ssize_t n)
 {
     char *host = 0;
-    int len;
-    if (!(len = parse_tls(buffer, n, &host))) {
+    int tls_len = parse_tls(buffer, n, &host);
+    int len = tls_len;
+    if (!len) {
         len = parse_http(buffer, n, &host, 0);
     }
     assert(len == 0 || host != 0);
     if (len <= 0) {
         return 0;
     }
+    #ifdef FIXER_YOUTUBE_STATS
+    // The video selector uses a lowercase DNS suffix. Preserve the original
+    // ClientHello bytes and normalize only the hostname used for lookup.
+    char video_host[253];
+    if (tls_len && len <= (int)sizeof(video_host) && youtube_video_hostname(host, len)) {
+        for (int i = 0; i < len; i++) {
+            char c = host[i];
+            video_host[i] = c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+        }
+        host = video_host;
+    }
+    #endif
     struct elem *v = mem_get(hosts, host, len);
     return v && v->len <= len;
 }
+
+#ifdef FIXER_YOUTUBE_STATS
+static bool is_youtube_media_host_list(const struct mphdr *hosts)
+{
+    static const char hostname[] = "googlevideo.com";
+    if (hosts->count != 1)
+        return false;
+    const struct elem *entry = mem_get(hosts, hostname, sizeof(hostname) - 1);
+    return entry && entry->len == sizeof(hostname) - 1;
+}
+#endif
 
 
 static bool check_ip(
@@ -311,6 +352,12 @@ static int on_trigger(int type, struct poolhd *pool, struct eval *val)
     bool can_reconn = (lav->sq_buff
         && (params.auto_level & AUTO_RECONN)
     );
+    #ifdef FIXER_YOUTUBE_STATS
+    // Pending SNI lets us collect the first request, but only a verified video
+    // connection can retry a request too large for the normal buffer.
+    if (can_reconn && (size_t)lav->sq_buff->lock >= params.bfsize && !youtube_stats_is_video(val))
+        can_reconn = false;
+    #endif
     if (!can_reconn && !(params.auto_level & AUTO_POST)) {
         return -1;
     }
@@ -357,7 +404,12 @@ static int on_trigger(int type, struct poolhd *pool, struct eval *val)
     }
     LOG(LOG_S, "save: ip=%s, id=%d\n", ADDR_STR, next->id);
     
-    cache->dp_mask |= lav->dp_mask;
+    uint64_t cacheable_mask = lav->dp_mask;
+    #ifdef FIXER_YOUTUBE_STATS
+    // A different hostname on the same address may use the media strategy.
+    cacheable_mask &= ~lav->youtube_media_mismatch_mask;
+    #endif
+    cache->dp_mask |= cacheable_mask;
     cache->detect = lav->detect;
     cache->dp = next;
     
@@ -368,9 +420,18 @@ static int on_trigger(int type, struct poolhd *pool, struct eval *val)
 }
 
 
-static int on_torst(struct poolhd *pool, struct eval *val)
+static int on_torst(struct poolhd *pool, struct eval *val, int error)
 {
-    if (on_trigger(DETECT_TORST, pool, val) == 0) {
+    bool stream_timeout = false;
+    #ifdef FIXER_YOUTUBE_STATS
+    // Let the client reconnect. A timed-out established stream is not a
+    // ClientHello failure and must not affect desync selection or replay.
+    stream_timeout = error == ETIMEDOUT &&
+        val->youtube_user_timeout_ms == VIDEO_STREAM_UNACKED_TIMEOUT_MS;
+    #else
+    (void)error;
+    #endif
+    if (!stream_timeout && on_trigger(DETECT_TORST, pool, val) == 0) {
         return 0;
     }
     struct linger l = { .l_onoff = 1 };
@@ -400,7 +461,12 @@ static int on_response(struct poolhd *pool, struct eval *val,
     struct desync_params *dp = params.dp;
     
     char *req = val->pair->sq_buff->data;
-    ssize_t qn = val->pair->sq_buff->size;
+    ssize_t qn = val->pair->sq_buff->lock;
+
+    // recv may supply a TLS handshake prefix before its message type arrives.
+    // Forward that prefix and leave TLS validation to the client.
+    if (sn > 0 && sn <= 5 && resp[0] == 22 && (sn == 1 || resp[1] == 3) && is_tls_chello(req, qn))
+        return -1;
     
     val->pair->dp_mask |= val->pair->dp->bit;
     
@@ -429,6 +495,42 @@ static inline void free_first_req(struct poolhd *pool, struct eval *client)
 {
     buff_push(pool, client->sq_buff);
     client->sq_buff = 0;
+}
+
+#ifdef FIXER_YOUTUBE_STATS
+// A modern ClientHello can span several of the 500-byte reads used by the
+// initial DPI strategy. Allow headroom for TLS record headers in the replay.
+enum { VIDEO_REPLAY_SIZE = 17 * 1024 };
+#endif
+
+static int save_first_req(struct poolhd *pool, struct eval *client,
+        const struct buffer *received, ssize_t length)
+{
+    size_t limit = received->size;
+    #ifdef FIXER_YOUTUBE_STATS
+    if ((youtube_stats_is_video(client->pair) || client->youtube_hello) && limit < VIDEO_REPLAY_SIZE)
+        limit = VIDEO_REPLAY_SIZE;
+    #endif
+    struct buffer *saved = client->sq_buff;
+    size_t used = saved ? saved->lock : 0;
+    if (used >= limit || (size_t)length >= limit - used) {
+        free_first_req(pool, client);
+        return 0;
+    }
+    if (!saved || saved->size < limit) {
+        struct buffer *larger = buff_pop(pool, limit);
+        if (!larger) {
+            return -1;
+        }
+        if (saved) {
+            memcpy(larger->data, saved->data, used);
+            buff_push(pool, saved);
+        }
+        client->sq_buff = saved = larger;
+    }
+    memcpy(saved->data + used, received->data, length);
+    saved->lock = used + length;
+    return 0;
 }
 
 
@@ -462,10 +564,14 @@ static int setup_conn(struct eval *client, const char *buffer, ssize_t n)
     for (; dp; dp = dp->next) {
         if (!(dp->bit & client->dp_mask) 
                 && (!dp->detect || (client->detect & dp->detect))
-                && (dp == init_dp || check_l34(dp, SOCK_STREAM, &client->pair->addr))
-                && check_proto_tcp(dp->proto, buffer, n) 
-                && (!dp->hosts || check_host(dp->hosts, buffer, n))) {
-            break;
+                && (dp == init_dp || check_l34(dp, SOCK_STREAM, &client->pair->addr))) {
+            if (check_proto_tcp(dp->proto, buffer, n) &&
+                    (!dp->hosts || check_host(dp->hosts, buffer, n)))
+                break;
+            #ifdef FIXER_YOUTUBE_STATS
+            if (dp->hosts && is_youtube_media_host_list(dp->hosts))
+                client->youtube_media_mismatch_mask |= dp->bit;
+            #endif
         }
         client->dp_mask |= dp->bit;
     }
@@ -501,6 +607,33 @@ static int cancel_setup(struct eval *remote)
     return 0;
 }
 
+#ifdef FIXER_YOUTUBE_STATS
+static void update_video_timeout(struct eval *remote, bool has_response)
+{
+    if (params.timeout)
+        return;
+
+    unsigned int timeout = 0;
+    if (youtube_stats_is_video(remote)) {
+        if (has_response) {
+            // A DNS hint is enough for the initial attempt. A shared
+            // address alone does not identify an established stream.
+            if (remote->pair->youtube_sni > 0)
+                timeout = VIDEO_STREAM_UNACKED_TIMEOUT_MS;
+        }
+        else if (remote->pair->sq_buff ||
+                remote->youtube_user_timeout_ms == VIDEO_HANDSHAKE_UNACKED_TIMEOUT_MS) {
+            timeout = VIDEO_HANDSHAKE_UNACKED_TIMEOUT_MS;
+        }
+    }
+
+    // Linux bounds outstanding writes, including a peer's zero window.
+    if (timeout != remote->youtube_user_timeout_ms &&
+            set_timeout(remote->fd, timeout) == 0)
+        remote->youtube_user_timeout_ms = timeout;
+}
+#endif
+
 
 ssize_t tcp_send_hook(struct poolhd *pool, 
         struct eval *remote, struct buffer *buff, ssize_t *n, bool *wait)
@@ -516,6 +649,9 @@ ssize_t tcp_send_hook(struct poolhd *pool,
                 && setup_conn(client, buff->data, *n) < 0) {
             return -1;
         }
+        #ifdef FIXER_YOUTUBE_STATS
+        update_video_timeout(remote, remote->recv_count > 0);
+        #endif
         int r = client->round_count;
         if (!check_round(client->dp->rounds, r)) {
             skip = 1;
@@ -527,10 +663,21 @@ ssize_t tcp_send_hook(struct poolhd *pool,
     }
     if (skip) {
         sn = send(remote->fd, buff->data + off, *n - off, 0);
-        if (sn < 0 && get_e() == EAGAIN) {
-            return 0;
+        if (sn < 0) {
+            int error = get_e();
+            if (error == EAGAIN)
+                return 0;
+            #ifdef FIXER_YOUTUBE_STATS
+            youtube_stats_upstream_write_error(remote, error);
+            #endif
         }
     }
+    #ifdef FIXER_YOUTUBE_STATS
+    if (remote->flag == FLAG_CONN && sn > 0) {
+        video_response_sent(pool, remote, sn);
+        youtube_stats_sent(remote);
+    }
+    #endif
     remote->pair->round_sent += sn;
     return sn;
 }
@@ -542,27 +689,44 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
     ssize_t n = recv(val->fd, buff->data, buff->size, 0);
     if (n < 1) {
         if (!n) {
+            #ifdef FIXER_YOUTUBE_STATS
+            if (val->flag == FLAG_CONN)
+                youtube_stats_upstream_end(val);
+            #endif
             if (val->flag != FLAG_CONN) {
                 val = val->pair;
             }
             return on_fin(pool, val);
         }
-        if (get_e() == EAGAIN) {
+        int error = get_e();
+        if (error == EAGAIN) {
             return 0;
         }
+        #ifdef FIXER_YOUTUBE_STATS
+        if (val->flag == FLAG_CONN && (error == ECONNRESET || error == ECONNREFUSED ||
+                error == ETIMEDOUT || error == EHOSTUNREACH || error == ENETUNREACH))
+            youtube_stats_connect_error(val, error);
+        #endif
         uniperror("recv");
-        switch (get_e()) {
+        switch (error) {
             case ECONNRESET:
             case ECONNREFUSED:
             case ETIMEDOUT: 
             case EHOSTUNREACH:
                 if (val->flag == FLAG_CONN)
-                    return on_torst(pool, val);
+                    return on_torst(pool, val, error);
                 else
                     return on_fin(pool, val->pair);
         }
         return -1;
     }
+    #ifdef FIXER_YOUTUBE_STATS
+    if (val->flag == FLAG_CONN && !val->recv_count)
+        update_video_timeout(val, true);
+    if (val->flag == FLAG_CONN)
+        video_response_received(pool, val, buff->data, n);
+    youtube_stats_recv(val, buff->data, n);
+    #endif
     val->recv_count += n;
     if (val->round_sent == 0) {
         val->round_count++;
@@ -584,19 +748,8 @@ ssize_t tcp_recv_hook(struct poolhd *pool,
             && (params.auto_level & AUTO_RECONN)
             && (val->sq_buff || val->recv_count == n))
     {
-        if (!val->sq_buff) {
-            if (!(val->sq_buff = buff_pop(pool, buff->size))) {
-                return -1;
-            }
-        }
-        val->sq_buff->lock += n;
-        
-        if ((size_t )val->sq_buff->lock >= val->sq_buff->size) {
-            free_first_req(pool, val);
-        }
-        else {
-            memcpy(val->sq_buff->data + val->sq_buff->lock - n, buff->data, n);
-        }
+        if (save_first_req(pool, val, buff, n) < 0)
+            return -1;
     }
     else if (val->pair->sq_buff) {
         if (on_response(pool, val, buff->data, n) == 0) {

@@ -5,21 +5,22 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-// release key from keystore.properties (local) or FIXER_KEYSTORE* env vars (CI); without it the debug key is used
+// Release key from keystore.properties (local) or FIXER_KEYSTORE* env vars (CI).
 val keystore = Properties().apply {
     rootProject.file("keystore.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
 }
 fun signing(prop: String, env: String): String? = keystore.getProperty(prop) ?: System.getenv(env)
 
-val updateHost = providers.gradleProperty("fixerUpdateHost").orElse("").get().trim()
-require(updateHost.isEmpty() || Regex("(?=.{1,253}$)([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?[.])+[a-zA-Z][a-zA-Z0-9-]{0,61}[a-zA-Z0-9]").matches(updateHost)) {
-    "fixerUpdateHost must be a DNS hostname"
+if (providers.gradleProperty("fixerRequireReleaseSigning").orNull == "true") {
+    require(listOf("storeFile", "storePassword", "keyAlias", "keyPassword").all {
+        !keystore.getProperty(it).isNullOrBlank()
+    }) { "Update staging requires all signing settings in keystore.properties." }
+    require(rootProject.file(keystore.getProperty("storeFile")).isFile) {
+        "The storeFile in keystore.properties must point to an existing keystore file."
+    }
 }
 
 android {
-    buildFeatures {
-        buildConfig = true
-    }
     namespace = "com.october.fixer"
     compileSdk = 34
 
@@ -28,9 +29,8 @@ android {
         // Android 10+: the tun/hev socket pair needs Os.setsockoptTimeval (API 29)
         minSdk = 29
         targetSdk = 34
-        versionCode = 7
-        versionName = "1.3.3"
-        buildConfigField("String", "UPDATE_HOST", "\"$updateHost\"")
+        versionCode = 15
+        versionName = "1.3.11"
     }
 
     signingConfigs {

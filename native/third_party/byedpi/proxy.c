@@ -12,6 +12,10 @@
 #include "extend.h"
 #include "error.h"
 #include "packets.h"
+#include "youtube-stats.h"
+#ifdef FIXER_YOUTUBE_STATS
+#include "video-response.h"
+#endif
 
 #ifdef _WIN32
     #include <winsock2.h>
@@ -435,12 +439,20 @@ int create_conn(struct poolhd *pool,
         LOG(LOG_S, "new conn: fd=%d, pair=%d, addr=%s:%d\n", 
             sfd, val->fd, ADDR_STR, ntohs(dst->in.sin_port));
     }
+    #ifdef FIXER_YOUTUBE_STATS
+    bool youtube_eligible = youtube_stats_eligible(dst, val);
+    bool youtube_dns = youtube_eligible && youtube_stats_dns(dst);
+    #endif
     int status = connect(sfd, &addr.sa, SA_SIZE(&addr));
     if (status == 0 && params.tfo) {
         LOG(LOG_S, "TFO supported!\n");
     }
     if (status < 0 && 
             get_e() != EINPROGRESS && get_e() != EAGAIN) {
+        #ifdef FIXER_YOUTUBE_STATS
+        if (youtube_eligible)
+            youtube_stats_immediate_failure(val, youtube_dns);
+        #endif
         uniperror("connect");
         close(sfd);
         return -1;
@@ -462,6 +474,12 @@ int create_conn(struct poolhd *pool,
     pair->addr = *dst;
     #endif
     pair->flag = FLAG_CONN;
+    #ifdef FIXER_YOUTUBE_STATS
+    pair->youtube_eligible = youtube_eligible;
+    pair->youtube_dns = youtube_dns;
+    if (status == 0)
+        youtube_stats_check_connected(pair);
+    #endif
     val->cb = &on_ignore;
     return 0;
 }
@@ -643,10 +661,69 @@ static int on_accept(struct poolhd *pool, struct eval *val, int et)
 }
 
 
+#ifdef FIXER_YOUTUBE_STATS
+// The default strategy reads 500 bytes. Inspect queued ClientHello data before
+// consuming it so the media strategy can use SNI-relative offsets past byte 500.
+static int media_hello_read_size(struct poolhd *pool, struct eval *client,
+        struct eval *remote, int events, size_t *read_size)
+{
+    if (client->flag == FLAG_CONN || client->recv_count || !remote->youtube_eligible)
+        return 0;
+
+    bool resumed = client->youtube_media_peek_waiting;
+    if (resumed) {
+        client->youtube_media_peek_waiting = false;
+        remove_timer(pool, remote);
+        if (mod_etype(pool, client, POLLIN) != 0)
+            return -1;
+    }
+
+    enum { MEDIA_HELLO_READ_SIZE = 5 + 16384, MEDIA_HELLO_WAIT_MS = 12 };
+    char hello[MEDIA_HELLO_READ_SIZE];
+    ssize_t count = recv(client->fd, hello, sizeof(hello), MSG_PEEK);
+    if (count <= 0 || (unsigned char)hello[0] != 22 ||
+            (count > 1 && (unsigned char)hello[1] != 3))
+        return 0;
+
+    char *host = NULL;
+    int length = parse_tls(hello, count, &host);
+    if (length > 0 && youtube_video_hostname(host, length)) {
+        if (*read_size < sizeof(hello))
+            *read_size = sizeof(hello);
+        return 0;
+    }
+    if (length || resumed || !(events & POLLIN) || (events & (POLLHUP | POLLRDHUP)) ||
+            !remote->youtube_dns || remote->tv_ms)
+        return 0;
+
+    size_t record_size = 0;
+    if (count >= 5) {
+        if (count >= 6 && !is_tls_chello(hello, count))
+            return 0;
+        record_size = 5 + (unsigned char)hello[3] * 256 + (unsigned char)hello[4];
+        if (record_size <= (size_t)count || record_size > sizeof(hello))
+            return 0;
+    }
+
+    // A DNS hint can justify one short wait for more bytes, but only the parsed
+    // ClientHello decides whether to select the media group.
+    if (mod_etype(pool, client, 0) != 0)
+        return -1;
+    client->youtube_media_peek_waiting = true;
+    // POLLTIMEOUT on the remote side resumes reading from its paired client.
+    set_timer(pool, remote, MEDIA_HELLO_WAIT_MS);
+    return 1;
+}
+#endif
+
 int on_tunnel(struct poolhd *pool, struct eval *val, int etype)
 {
     ssize_t n = 0;
     struct eval *pair = val->pair;
+    #ifdef FIXER_YOUTUBE_STATS
+    if ((etype & POLLOUT) && val->flag == FLAG_CONN)
+        youtube_stats_check_connected(val);
+    #endif
     
     if (etype & POLLOUT || etype == POLLTIMEOUT) {
         LOG(LOG_S, "pollout (fd=%d)\n", val->fd);
@@ -655,6 +732,9 @@ int on_tunnel(struct poolhd *pool, struct eval *val, int etype)
     }
     if (val->buff) {
         if (etype & POLLHUP) {
+            #ifdef FIXER_YOUTUBE_STATS
+            youtube_stats_connect_closing(val->flag == FLAG_CONN ? val : pair);
+            #endif
             return -1;
         }
         n = val->buff->lock - val->buff->offset;
@@ -678,7 +758,17 @@ int on_tunnel(struct poolhd *pool, struct eval *val, int etype)
             return -1;
         }
     }
-    struct buffer *buff = buff_pop(pool, params.bfsize);
+    size_t read_size = params.bfsize;
+    #ifdef FIXER_YOUTUBE_STATS
+    int media_read = media_hello_read_size(pool, val, pair, etype, &read_size);
+    if (media_read)
+        return media_read < 0 ? -1 : 0;
+    // Use larger downstream reads on established video connections only.
+    if (val->recv_count && read_size < 16384 && youtube_stats_is_video(val)) {
+        read_size = 16384;
+    }
+    #endif
+    struct buffer *buff = buff_pop(pool, read_size);
     if (!buff) {
         return -1;
     }
@@ -915,8 +1005,14 @@ int on_connect(struct poolhd *pool, struct eval *val, int et)
             uniperror("getsockopt SO_ERROR");
             return -1;
         }
+        #ifdef FIXER_YOUTUBE_STATS
+        youtube_stats_connect_error(val, error);
+        #endif
     }
     else {
+        #ifdef FIXER_YOUTUBE_STATS
+        youtube_stats_check_connected(val);
+        #endif
         if (mod_etype(pool, val, POLLIN) ||
                 mod_etype(pool, val->pair, POLLIN)) {
             uniperror("mod_etype");
@@ -944,7 +1040,11 @@ int start_event_loop(int srvfd)
 {
     server_fd = srvfd;
     
-    struct poolhd *pool = init_pool(params.max_open * 2 + 1);
+    int capacity = params.max_open * 2 + 1;
+    #ifdef FIXER_YOUTUBE_STATS
+    capacity += 2; // YouTube stats control socket and response timer.
+    #endif
+    struct poolhd *pool = init_pool(capacity);
     if (!pool) {
         close(srvfd);
         return -1;
@@ -954,10 +1054,17 @@ int start_event_loop(int srvfd)
         close(srvfd);
         return -1;
     }
+    #ifdef FIXER_YOUTUBE_STATS
+    youtube_stats_open(pool);
+    video_response_open(pool);
+    #endif
     loop_event(pool);
     
     LOG(LOG_S, "exit\n");
     destroy_pool(pool);
+    #ifdef FIXER_YOUTUBE_STATS
+    youtube_stats_close();
+    #endif
     return 0;
 }
 

@@ -14,6 +14,13 @@ object ReportFormat {
 
     fun line(key: String, value: Any?): String = "$key=${clean(value?.toString() ?: "none")}"
 
+    /** [stored] is a validated `timestamp,stage,code` event from the diagnostics preferences. */
+    internal fun event(index: Int, stored: String, now: Long): String {
+        val timestamp = stored.substringBefore(',').toLong()
+        val age = ((now - timestamp) / 1000).coerceIn(0L, 999_999L)
+        return line("event.$index", "${age}s_ago,${stored.substringAfter(',')}")
+    }
+
     /** Drops lines that do not match [LINE]; cuts whole lines from the end so the result fits [MAX_CHARS]. */
     fun render(lines: List<String>): String {
         val out = StringBuilder()

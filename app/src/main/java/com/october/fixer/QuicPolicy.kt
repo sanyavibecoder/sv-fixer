@@ -7,9 +7,10 @@ internal class QuicPolicy(
     private val robloxUid: Int?,
     private val fallbackUids: Set<Int>,
     private val nowMs: () -> Long,
+    private val youtubeUids: Set<Int> = emptySet(),
     private val ownerUid: (InetSocketAddress, InetSocketAddress) -> Int,
 ) {
-    enum class Route { TCP_FALLBACK, ROBLOX, UNKNOWN }
+    enum class Route { TCP_FALLBACK, YOUTUBE_FALLBACK, ROBLOX, UNKNOWN }
 
     private data class Entry(val route: Route, val expiresAt: Long)
 
@@ -31,6 +32,7 @@ internal class QuicPolicy(
         val route = when {
             uid < 0 -> Route.UNKNOWN
             uid == robloxUid -> Route.ROBLOX
+            uid in youtubeUids && uid in fallbackUids -> Route.YOUTUBE_FALLBACK
             uid in fallbackUids -> Route.TCP_FALLBACK
             else -> Route.UNKNOWN
         }

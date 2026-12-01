@@ -6,6 +6,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
@@ -27,6 +28,7 @@ import java.io.File
 import java.io.FileDescriptor
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -41,6 +43,7 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class FixVpnService : VpnService() {
 
@@ -50,6 +53,7 @@ class FixVpnService : VpnService() {
     private var sender: Thread? = null
     private var pool: ExecutorService? = null
     private var byedpi: Process? = null
+    private var playbackSocket: YoutubePlaybackSocket? = null
     private var sockTun: FileDescriptor? = null
     private var sockHev: ParcelFileDescriptor? = null
     private var hevStarted = false
@@ -59,7 +63,10 @@ class FixVpnService : VpnService() {
     @Volatile private var foreground = false
     private val foregroundLock = Any()
     private var netCallback: ConnectivityManager.NetworkCallback? = null
-    @Volatile private var dnsNetwork = DnsNetwork(null)
+    private val dnsState = AtomicReference(DnsNetwork(null))
+    private var dnsNetwork: DnsNetwork
+        get() = dnsState.get()
+        set(value) { dnsState.set(value) }
     private var gameDnsEnabled = false
     private var clashAssets: ClashAssetRelay? = null
     private var hevWatch: Thread? = null
@@ -67,6 +74,15 @@ class FixVpnService : VpnService() {
     @Volatile private var session = 0 // bumped by every startVpn: a late failure or restart of an older one is ignored
     @Volatile private var restartPending = false // hev and byedpi may die together: one restart, not two failures
     private val worker = Executors.newSingleThreadExecutor() // start/stop take ~1 s and would freeze the UI
+    private var telegramGeneration = 0
+    private val telegramSettingChanged = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == KEY_TG && !destroyed) worker.execute { refreshTelegram() }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        getSharedPreferences(PREFS, MODE_PRIVATE).registerOnSharedPreferenceChangeListener(telegramSettingChanged)
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStartId = startId
@@ -119,9 +135,7 @@ class FixVpnService : VpnService() {
         try {
             Diagnostics.noteServiceKilled(this)
             if (prepare(this) != null) throw StartFailure("permission_missing", "Разрешение Android на VPN не выдано")
-            DnsStats.reset()
-            val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
-            if (prefs.contains(LEGACY_KEY_TG)) prefs.edit().remove(LEGACY_KEY_TG).apply()
+            val dnsStats = DnsStats.startSession()
             val gameApps = SUPERCELL_APPS.filter { pkg ->
                 try {
                     packageManager.getPackageInfo(pkg, 0)
@@ -132,9 +146,9 @@ class FixVpnService : VpnService() {
             }
             gameDnsEnabled = gameApps.isNotEmpty()
             val domain = tgDomain(this)
-            if (domain.isNotEmpty() && CLASH_APP in gameApps) {
+            if (CLASH_APP in gameApps) {
                 clashAssets = try {
-                    ClashAssetRelay(TgBridge.workerHost(domain)) { code -> onClashRelayResult(mine, code) }
+                    ClashAssetRelay(TgBridge.workerHost(domain), dnsStats) { code -> onClashRelayResult(mine, code) }
                 } catch (_: Exception) {
                     clashRelayCode = "listener_failed"
                     Diagnostics.recordVpnStage(this, "clash_assets_relay", clashRelayCode)
@@ -175,12 +189,14 @@ class FixVpnService : VpnService() {
                 stopVpn(final = false)
                 return
             }
-            if (domain.isNotEmpty()) startTelegram(domain, mine)
+            if (tgEnabled(this)) startTelegram(domain)
+            val youtubeStats = YoutubeTunnelStats(playbackSocket, dnsState::get)
+            youtubeTunnelStats = youtubeStats
             running = true
             Diagnostics.setVpnAlive(this, true) // after `running`: the activity reads the flag only while not running
             Diagnostics.recordVpnStage(this, "vpn_running", "ok")
             broadcastState()
-            reader = Thread({ readLoop(fd, gameApps) }, "fix-reader").also { it.start() }
+            reader = Thread({ readLoop(fd, gameApps, youtubeStats, dnsStats) }, "fix-reader").also { it.start() }
             sender = Thread({ tunnelToTun() }, "fix-tunnel-rx").also { it.start() }
             hevWatch = Thread({ watchTunnel(mine) }, "fix-hev-watch").also { it.start() }
         } catch (e: Throwable) {
@@ -206,12 +222,31 @@ class FixVpnService : VpnService() {
 
     private class StartFailure(val code: String, message: String) : IllegalStateException(message)
 
-    private fun startTelegram(domain: String, mine: Int) {
+    @Synchronized
+    private fun refreshTelegram() {
+        if (destroyed || !running) return
+        if (tgEnabled(this)) {
+            if (tg != null) return
+            startTelegram(tgDomain(this))
+        } else {
+            tg?.close()
+            tg = null
+            tgLocalCode = "off"
+            tgRelayCode = "not_used"
+            tgError = null
+        }
+        broadcastState(refreshTile = false)
+    }
+
+    private fun startTelegram(domain: String) {
+        val mine = ++telegramGeneration
+        tgError = null
+        tgRelayCode = "not_used"
         try {
             val secret = try {
-                TgBridge.parseSecret(tgSecret(this)).also { require(it.size == 16) }
+                TgBridge.parseSecret(tgSecret(this))
             } catch (_: IllegalArgumentException) {
-                throw StartFailure("bad_secret", "Ключ локального прокси повреждён")
+                throw StartFailure("bad_secret", getString(R.string.telegram_proxy_bad_secret))
             }
             val bridge = TgBridge(domain, secret,
                 relayResult = { code -> onTelegramRelayResult(mine, code) },
@@ -239,7 +274,7 @@ class FixVpnService : VpnService() {
     }
 
     @Synchronized private fun onTelegramRelayResult(mine: Int, code: String) {
-        if (!running || session != mine || tgRelayCode == code) return
+        if (!running || tg == null || telegramGeneration != mine || tgRelayCode == code) return
         tgRelayCode = code
         tgError = TgBridge.relayErrorMessage(code)
         Diagnostics.recordVpnStage(this, "telegram_relay", code)
@@ -247,7 +282,7 @@ class FixVpnService : VpnService() {
     }
 
     @Synchronized private fun onTelegramListenerFailed(mine: Int) {
-        if (!running || session != mine) return
+        if (!running || tg == null || telegramGeneration != mine) return
         tg?.close()
         tg = null
         tgLocalCode = "listener_failed"
@@ -305,11 +340,14 @@ class FixVpnService : VpnService() {
         val assetRoute = clashAssets?.let {
             listOf("-j", ":${DnsPolicy.CLASH_RELAY_IP}/32", "-V", "443", "-C", "127.0.0.1:${it.port}", "-An")
         }.orEmpty()
+        val playbackPath = File(cacheDir, "playback-proxy.sock")
+        playbackPath.delete()
         val p = ProcessBuilder(
             listOf(exe.path, "--ip", "127.0.0.1", "--port", SOCKS_PORT.toString()) +
-                assetRoute + gamePorts + listOf("-H", skip.path, "-An") + DPI_ARGS
+                assetRoute + gamePorts + listOf("-H", skip.path, "-An") + YOUTUBE_MEDIA_DPI_ARGS + DPI_ARGS
         )
             .redirectErrorStream(true)
+            .apply { environment()["FIXER_PLAYBACK_SOCKET"] = playbackPath.path }
             .start()
         byedpi = p
         Thread({
@@ -322,6 +360,7 @@ class FixVpnService : VpnService() {
         if (p.waitFor(300, TimeUnit.MILLISECONDS)) {
             throw StartFailure("native_exit", "byedpi завершился при запуске (код ${p.exitValue()})")
         }
+        playbackSocket = YoutubePlaybackSocket(playbackPath)
     }
 
     @Synchronized
@@ -434,7 +473,9 @@ class FixVpnService : VpnService() {
         if (!TProxy.TProxyIsRunning()) throw IllegalStateException("hev завершился при старте")
     }
 
-    private fun readLoop(fd: ParcelFileDescriptor, gameApps: List<String>) {
+    private fun readLoop(
+        fd: ParcelFileDescriptor, gameApps: List<String>, youtubeStats: YoutubeTunnelStats, dnsStats: DnsStats.Session,
+    ) {
         val input = FileInputStream(fd.fileDescriptor)
         val output = tunOut ?: return
         val sock = sockTun ?: return
@@ -449,37 +490,43 @@ class FixVpnService : VpnService() {
             robloxUid = packageUid(ROBLOX),
             fallbackUids = (APPS + gameApps).filter { it != ROBLOX }.mapNotNull(::packageUid).toSet(),
             nowMs = SystemClock::elapsedRealtime,
+            youtubeUids = YOUTUBE_APPS.mapNotNull(::packageUid).toSet(),
             ownerUid = { source, destination -> cm.getConnectionOwnerUid(OsConstants.IPPROTO_UDP, source, destination) },
         )
+        fun dropQuic(route: QuicPolicy.Route, length: Int): Boolean {
+            if (route != QuicPolicy.Route.TCP_FALLBACK && route != QuicPolicy.Route.YOUTUBE_FALLBACK) return false
+            if (route == QuicPolicy.Route.YOUTUBE_FALLBACK) {
+                youtubeStats.dropYoutubeUdp443(SystemClock.elapsedRealtime())
+                // Fail the QUIC socket promptly so YouTube can fall back to TCP.
+                PacketUtils.udp443Unreachable(buf, length)?.let { reply ->
+                    try {
+                        synchronized(output) { output.write(reply) }
+                    } catch (_: IOException) {
+                        // The best-effort error reply must not stop packet forwarding.
+                    }
+                }
+            }
+            dnsStats.count("quic_drop")
+            return true
+        }
         try {
             while (!Thread.currentThread().isInterrupted) {
                 val n = input.read(buf)
                 if (n < 0) break
                 if (n == 0) continue
-                if (buf[0].toInt() and 0xF0 == 0x60) DnsStats.count("tun_ipv6")
+                if (buf[0].toInt() and 0xF0 == 0x60) dnsStats.count("tun_ipv6")
                 val udp = PacketUtils.parseUdp(buf, n)
                 val req = udp?.takeIf { it.dstPort == 53 }
                 if (req != null) {
-                    DnsStats.count("tun_dns")
-                    pool?.execute {
-                        val reply = PacketUtils.buildReply(req, resolve(req.payload))
-                        try {
-                            synchronized(output) { output.write(reply) }
-                        } catch (_: Exception) {
-                        }
-                    }
+                    dnsStats.count("tun_dns")
+                    enqueueDns(req, output, youtubeStats, dnsStats)
                     continue
                 }
                 if (udp != null) { // game traffic etc.: direct, byedpi's UDP relay broke Roblox joins (error 279)
                     if (udp.dstPort == 443) {
-                        when (quicPolicy.route(udp)) {
-                            QuicPolicy.Route.TCP_FALLBACK -> {
-                                DnsStats.count("quic_drop")
-                                continue
-                            }
-                            QuicPolicy.Route.ROBLOX -> DnsStats.count("quic_roblox")
-                            QuicPolicy.Route.UNKNOWN -> DnsStats.count("quic_unknown")
-                        }
+                        val route = quicPolicy.route(udp)
+                        if (dropQuic(route, n)) continue
+                        dnsStats.count(if (route == QuicPolicy.Route.ROBLOX) "quic_roblox" else "quic_unknown")
                     }
                     relay?.send(udp)
                     viaRelay++
@@ -487,17 +534,15 @@ class FixVpnService : VpnService() {
                 }
                 // A fragment is not a complete datagram for UdpRelay, but the first header can still require TCP fallback.
                 val fragment = PacketUtils.firstIpv4Udp443Fragment(buf, n)
-                if (fragment != null && quicPolicy.route(fragment) == QuicPolicy.Route.TCP_FALLBACK) {
-                    DnsStats.count("quic_drop")
-                    continue
-                }
-                if (PacketUtils.isTcpTo(buf, n, TUN_DNS, 53)) DnsStats.count("tun_tcp53")
+                if (fragment != null && dropQuic(quicPolicy.route(fragment), n)) continue
+                if (PacketUtils.isTcpTo(buf, n, TUN_DNS, 53)) dnsStats.count("tun_tcp53")
                 try {
                     Os.write(sock, buf, 0, n)
                     viaTunnel++
+                    if (PacketUtils.isTcp443Syn(buf, n)) dnsStats.count("tcp443_syn_to_hev")
                 } catch (_: ErrnoException) {
                     // queue full (send timed out): drop like a congested link
-                    DnsStats.count("tun_full")
+                    dnsStats.count("tun_full")
                 }
             }
         } catch (_: Exception) {
@@ -523,36 +568,75 @@ class FixVpnService : VpnService() {
         }
     }
 
-    private fun resolve(query: ByteArray): ByteArray {
-        val question = DnsPolicy.question(query) ?: return PacketUtils.servfail(query)
-        if (question.type == 28) DnsStats.count("tun_dns_aaaa")
+    private fun enqueueDns(req: UdpDns, output: FileOutputStream, youtubeStats: YoutubeTunnelStats, dnsStats: DnsStats.Session) {
+        // Parse once on receipt. Queued work contributes a reply only when it actually writes to TUN.
+        val question = DnsPolicy.question(req.payload)
+        val type = question?.takeIf { it.klass == 1 }?.let { YoutubeTunnelStats.type(it.type) }
+        val youtube = if (type != null) YoutubeTunnelStats.target(question.host) else null
+        if (youtube != null && type != null) youtubeStats.query(youtube, type, SystemClock.elapsedRealtime())
+        pool?.execute {
+            val state = dnsNetwork
+            val isApiAddress = question?.host == YoutubeFeedProbe.HOST && type == YoutubeTunnelStats.Type.A
+            val lookupStarted = if (isApiAddress) SystemClock.elapsedRealtime() else 0L
+            var fromCache = false
+            val onCacheHit: (() -> Unit)? = if (isApiAddress) ({ fromCache = true }) else null
+            val reply = if (question == null) PacketUtils.servfail(req.payload)
+                else resolve(req.payload, question, dnsStats, state, onCacheHit)
+            val packet = PacketUtils.buildReply(req, reply)
+            val playback = youtubeStats.playback
+            val addresses = if (playback != null && question != null && youtube == YoutubeTunnelStats.Target.VIDEO) {
+                DnsPolicy.addressAnswers(req.payload, reply, question.type)
+            } else emptyList()
+            if (addresses.isNotEmpty()) playback?.remember(addresses, PacketUtils.cacheTtlMs(reply))
+            try {
+                synchronized(output) { output.write(packet) }
+                if (youtube != null && type != null) {
+                    youtubeStats.reply(youtube, type, DnsPolicy.rcode(reply), DnsPolicy.answers(reply))
+                }
+                if (isApiAddress && state === dnsNetwork) {
+                    state.rememberYoutubeApiReply(req.payload, reply, lookupStarted, fromCache)
+                }
+            } catch (_: Exception) {
+                // The TUN can close while this query is being resolved.
+            }
+        }
+    }
+
+    private fun resolve(
+        query: ByteArray, question: DnsPolicy.Question, dnsStats: DnsStats.Session, state: DnsNetwork,
+        onCacheHit: (() -> Unit)?,
+    ): ByteArray {
+        if (question.type == 28) dnsStats.count("tun_dns_aaaa")
         val target = if (question.klass == 1 && question.type == 1) DnsStats.target(question.host) else null
-        if (target == null) return resolve(query, question, null)
+        if (target == null) return resolve(query, question, null, dnsStats, state, onCacheHit)
         val start = SystemClock.elapsedRealtime()
-        val reply = resolve(query, question, target)
-        if (DnsPolicy.answers(reply) == 0 && DnsPolicy.rcode(reply) != 2) DnsStats.count("returned_empty")
-        if (SystemClock.elapsedRealtime() - start > 3000) DnsStats.count("slow_3s")
+        val reply = resolve(query, question, target, dnsStats, state, onCacheHit)
+        if (DnsPolicy.answers(reply) == 0 && DnsPolicy.rcode(reply) != 2) dnsStats.count("returned_empty")
+        if (SystemClock.elapsedRealtime() - start > 3000) dnsStats.count("slow_3s")
         return reply
     }
 
     /** [target] is the [DnsStats] bucket of an A query, or null when the query is not counted. */
-    private fun resolve(query: ByteArray, question: DnsPolicy.Question, target: String?): ByteArray {
-        val state = dnsNetwork
+    private fun resolve(
+        query: ByteArray, question: DnsPolicy.Question, target: String?, dnsStats: DnsStats.Session, state: DnsNetwork,
+        onCacheHit: (() -> Unit)?,
+    ): ByteArray {
         total++
         if (clashAssets != null) {
             DnsPolicy.clashRelayReply(query, question)?.let { return it }
         }
         state.cache.get(query)?.let {
-            if (target != null) DnsStats.hit(target, "cache", outcome(it, it, "error"), 0)
+            onCacheHit?.invoke()
+            if (target != null) dnsStats.hit(target, "cache", outcome(it, it, "error"), 0)
             return it
         }
         if (state.failures.has(query)) {
-            if (target != null) DnsStats.hit(target, "cache", "servfail", 0)
+            if (target != null) dnsStats.hit(target, "cache", "servfail", 0)
             return PacketUtils.servfail(query)
         }
         if (question.local) {
             val at = SystemClock.elapsedRealtime()
-            val answer = attempt(target, "system", query, state.system(query), "error", at)
+            val answer = attempt(dnsStats, target, "system", query, state.system(query), "error", at)
             if (answer != null) {
                 state.cache.put(query, answer)
                 return answer
@@ -560,7 +644,7 @@ class FixVpnService : VpnService() {
         }
         val gameQuery = gameDnsEnabled && question.game && question.klass == 1 && question.type == 1
         if (gameQuery) {
-            val answer = gameAnswer(state, query, target)
+            val answer = gameAnswer(state, query, target, dnsStats)
             if (answer != null) {
                 state.cache.put(query, answer)
                 return answer
@@ -573,10 +657,10 @@ class FixVpnService : VpnService() {
             { timeoutMs: Int ->
                 var failure = "error"
                 val at = SystemClock.elapsedRealtime()
-                val raw = if (i < UPSTREAMS.size) doh(UPSTREAMS[i], query, timeoutMs) { failure = it }
+                val raw = if (i < UPSTREAMS.size) doh(dnsStats, UPSTREAMS[i], query, timeoutMs) { failure = it }
                 else udp(UDP_SERVERS[i - UPSTREAMS.size], query, timeoutMs) { failure = it }
                 val name = if (i < UPSTREAMS.size) DOH_NAMES[i] else UDP_NAMES[i - UPSTREAMS.size]
-                val r = attempt(target, name, query, raw, failure, at)
+                val r = attempt(dnsStats, target, name, query, raw, failure, at)
                 if (r != null) rank.ok(i, (SystemClock.elapsedRealtime() - at).toInt()) else rank.fail(i)
                 r
             }
@@ -609,11 +693,11 @@ class FixVpnService : VpnService() {
      * Null's wins if its answer is usable and its server accepts TCP 9339 within [GAME_PREFERRED_MS] of the start;
      * only otherwise Xbox DNS is used (waiting at most [GAME_TOTAL_MS]). Null: use the normal path.
      */
-    private fun gameAnswer(state: DnsNetwork, query: ByteArray, target: String?): ByteArray? {
+    private fun gameAnswer(state: DnsNetwork, query: ByteArray, target: String?, dnsStats: DnsStats.Session): ByteArray? {
         val reachability = java.util.Collections.synchronizedMap(java.util.IdentityHashMap<ByteArray, Boolean>())
         fun candidate(source: String): Callable<GameDnsAnswer?> = Callable {
             val at = SystemClock.elapsedRealtime()
-            val raw = if (source == "dot_nulls") state.game(query) { doh(UPSTREAMS[0], it) }
+            val raw = if (source == "dot_nulls") state.game(query) { doh(dnsStats, UPSTREAMS[0], it) }
             else XBOX_DNS.firstNotNullOfOrNull { server ->
                 udp(server, query, 1200) {}?.takeIf { DnsPolicy.usable(query, it) && DnsPolicy.rcode(it) == 0 && DnsPolicy.answers(it) > 0 }
             }
@@ -623,7 +707,7 @@ class FixVpnService : VpnService() {
             val ms = (SystemClock.elapsedRealtime() - at).toInt()
             val reachable = reply != null && gameReachable(query, reply).also { reachability[reply] = it }
             // DnsStats has no "udp_xbox" row: Xbox DNS is counted as dot_xbox. "ok" = a reply and a reachable server.
-            if (target != null) DnsStats.hit(target, if (source == "dot_nulls") source else "dot_xbox", if (reachable) "ok" else "error", ms)
+            if (target != null) dnsStats.hit(target, if (source == "dot_nulls") source else "dot_xbox", if (reachable) "ok" else "error", ms)
             reply?.let { GameDnsAnswer(it, source, ms) }
         }
         val isReachable = { reply: ByteArray -> reachability[reply] == true }
@@ -675,10 +759,13 @@ class FixVpnService : VpnService() {
     }
 
     /** Counts one upstream attempt for a counted [target]; returns [reply] if it is usable, else null. */
-    private fun attempt(target: String?, upstream: String, query: ByteArray, reply: ByteArray?, failure: String, startedAt: Long): ByteArray? {
+    private fun attempt(
+        dnsStats: DnsStats.Session, target: String?, upstream: String, query: ByteArray,
+        reply: ByteArray?, failure: String, startedAt: Long,
+    ): ByteArray? {
         val usable = reply?.takeIf { DnsPolicy.usable(query, it) }
         if (target != null) {
-            DnsStats.hit(target, upstream, outcome(usable, reply, failure), (SystemClock.elapsedRealtime() - startedAt).toInt())
+            dnsStats.hit(target, upstream, outcome(usable, reply, failure), (SystemClock.elapsedRealtime() - startedAt).toInt())
         }
         return usable
     }
@@ -718,7 +805,9 @@ class FixVpnService : VpnService() {
         }
     }
 
-    private fun doh(url: String, query: ByteArray, timeoutMs: Int = 2500, onFailure: ((String) -> Unit)? = null): ByteArray? {
+    private fun doh(
+        dnsStats: DnsStats.Session, url: String, query: ByteArray, timeoutMs: Int = 2500, onFailure: ((String) -> Unit)? = null,
+    ): ByteArray? {
         var c: HttpURLConnection? = null
         return try {
             // The app UID is outside the VPN. Keep Android's normal socket path here.
@@ -732,7 +821,7 @@ class FixVpnService : VpnService() {
                 setRequestProperty("Accept", "application/dns-message")
             }
             val (request, ecsAdded) = PacketUtils.withEcsZero(query)
-            DnsStats.count(if (ecsAdded) "ecs_added" else "ecs_skipped")
+            dnsStats.count(if (ecsAdded) "ecs_added" else "ecs_skipped")
             c.outputStream.use { it.write(request) }
             if (c.responseCode != 200) {
                 c.disconnect()
@@ -887,6 +976,8 @@ class FixVpnService : VpnService() {
                 p.waitFor(500, TimeUnit.MILLISECONDS)
             }
         }
+        playbackSocket?.close()
+        playbackSocket = null
         sender?.join(500); sender = null
         try { sockHev?.close() } catch (_: Exception) {}
         sockHev = null
@@ -929,6 +1020,7 @@ class FixVpnService : VpnService() {
 
     override fun onDestroy() {
         destroyed = true
+        getSharedPreferences(PREFS, MODE_PRIVATE).unregisterOnSharedPreferenceChangeListener(telegramSettingChanged)
         worker.shutdown()
         synchronized(this) { if (running) stopVpn() }
         super.onDestroy()
@@ -940,10 +1032,20 @@ class FixVpnService : VpnService() {
         const val ACTION_RESTART = "com.october.fixer.RESTART"
         const val EXTRA_SERVER_RETRY = "com.october.fixer.SERVER_RETRY"
         const val PREFS = "fixer"
-        private const val LEGACY_KEY_TG = "tg"
+        const val KEY_TG = "tg"
         const val KEY_TG_DOMAIN = "tg_domain"
+        // the author's Cloudflare zone with kws1..kws5/kws203 records; a user's own domain overrides it
+        const val DEFAULT_TG_DOMAIN = "teneighty.bet"
+
+        fun tgEnabled(c: android.content.Context): Boolean {
+            val prefs = c.getSharedPreferences(PREFS, MODE_PRIVATE)
+            // Versions with automatic startup have a proxy secret but may have removed the switch setting.
+            return prefs.getBoolean(KEY_TG, prefs.contains(KEY_TG_SECRET))
+        }
+
         fun tgDomain(c: android.content.Context): String =
-            c.getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_TG_DOMAIN, null).orEmpty()
+            c.getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_TG_DOMAIN, null)?.takeIf { it.isNotEmpty() }
+                ?: DEFAULT_TG_DOMAIN
 
         /** The local proxy's secret, made once and kept: Telegram stores it with the proxy entry. */
         @Synchronized fun tgSecret(c: android.content.Context): String {
@@ -971,15 +1073,17 @@ class FixVpnService : VpnService() {
             { task -> Thread(task, "game-dns").apply { isDaemon = true } },
         )
         private const val SOCK_BUF = 1 shl 20
-        private const val SOCKS_PORT = 21080
-        // picked by testing on the user's ISP (Wi-Fi "Bureya_5G"); the simpler disorder/tlsrec presets time out.
+        internal const val SOCKS_PORT = 21080
+        // Some Googlevideo CDN hosts stall during TLS setup with the general profile.
+        private val YOUTUBE_MEDIA_DPI_ARGS = "-V 443 -Kt -H :googlevideo.com -q5+s -s25+s -An".split(" ")
+        // picked by testing on a home ISP; the simpler disorder/tlsrec presets time out.
         // "-b+500" is --buf-size 500, not an offset; tested on the phone: same speed, and -b 16384 failed some requests
         private val DPI_ARGS = "-s1 -q1 -Y -Ar -s5 -o1+s -At -f-1 -r1+s -As -s1 -o1+s -s-1 -An -b+500".split(" ")
         private val NO_DESYNC_HOSTS = listOf("roblox.com", "rbxcdn.com", "rbx.com", "rbxinfra.com", "roblox.cn")
-        private val APPS = listOf(
-            "com.google.android.youtube", "com.roblox.client", "com.android.chrome", "com.mi.globalbrowser",
+        internal val YOUTUBE_APPS = listOf("com.google.android.youtube", "app.revanced.android.youtube")
+        private val APPS = YOUTUBE_APPS + listOf(
+            "com.roblox.client", "com.android.chrome", "com.mi.globalbrowser",
             "com.yandex.browser", "org.mozilla.firefox", "com.opera.browser", "com.sec.android.app.sbrowser",
-            "app.revanced.android.youtube",
         )
         internal const val CLASH_APP = "com.supercell.clashroyale"
         internal const val BRAWL_APP = "com.supercell.brawlstars"
@@ -1026,6 +1130,9 @@ class FixVpnService : VpnService() {
             private set
 
         @Volatile internal var routedApps: Set<String> = emptySet()
+            private set
+
+        @Volatile internal var youtubeTunnelStats: YoutubeTunnelStats? = null
             private set
 
         /** Apps routed into the current VPN session, 0 while it is off. */

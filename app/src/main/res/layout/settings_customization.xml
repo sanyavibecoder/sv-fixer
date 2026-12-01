@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:background="@drawable/card"
+    android:clipToOutline="true"
+    android:orientation="vertical"
+    android:paddingHorizontal="14dp"
+    android:paddingVertical="8dp">
+
+    <Switch
+        android:id="@+id/particlesSwitch"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="?android:attr/selectableItemBackground"
+        android:fontFamily="@font/inter_medium"
+        android:gravity="center_vertical"
+        android:minHeight="56dp"
+        android:saveEnabled="false"
+        android:switchPadding="8dp"
+        android:text="@string/settings_glow_particles"
+        android:textColor="@color/text_primary"
+        android:textSize="15sp"
+        android:thumbTint="@color/switch_thumb"
+        android:trackTint="@color/switch_track" />
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="1dp"
+        android:background="@color/stroke"
+        android:importantForAccessibility="no" />
+
+    <Switch
+        android:id="@+id/snowSwitch"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="?android:attr/selectableItemBackground"
+        android:fontFamily="@font/inter_medium"
+        android:gravity="center_vertical"
+        android:minHeight="56dp"
+        android:saveEnabled="false"
+        android:switchPadding="8dp"
+        android:text="@string/settings_snow"
+        android:textColor="@color/text_primary"
+        android:textSize="15sp"
+        android:thumbTint="@color/switch_thumb"
+        android:trackTint="@color/switch_track" />
+</LinearLayout>

@@ -28,6 +28,7 @@
 
 #include "packets.h"
 #include "error.h"
+#include "youtube-stats.h"
 
 #define DEFAULT_TTL 8
 #define ERR_WAIT -12
@@ -230,6 +231,9 @@ static ssize_t send_fake(struct eval *val, const char *buffer,
         }
         len = splice(fds[0], 0, val->fd, 0, len, 0);
         if (len < 0) {
+            #ifdef FIXER_YOUTUBE_STATS
+            youtube_stats_upstream_write_error(val, get_e());
+            #endif
             uniperror("splice");
             break;
         }
@@ -395,7 +399,17 @@ static void restore_state(struct eval *val)
 }
 
 
-static ssize_t send_oob(int sfd, char *buffer,
+static ssize_t desync_send(struct eval *remote, const char *buffer, size_t length, int flags)
+{
+    ssize_t sent = send(remote->fd, buffer, length, flags);
+    #ifdef FIXER_YOUTUBE_STATS
+    if (sent < 0)
+        youtube_stats_upstream_write_error(remote, get_e());
+    #endif
+    return sent;
+}
+
+static ssize_t send_oob(struct eval *remote, char *buffer,
         ssize_t n, long pos, const char *c)
 {
     if (n <= pos) {
@@ -404,7 +418,7 @@ static ssize_t send_oob(int sfd, char *buffer,
     char rchar = buffer[pos];
     buffer[pos] = c[1] ? c[0] : 'a';
     
-    ssize_t len = send(sfd, buffer, pos + 1, MSG_OOB);
+    ssize_t len = desync_send(remote, buffer, pos + 1, MSG_OOB);
     buffer[pos] = rchar;
     
     if (len < 0) {
@@ -600,7 +614,7 @@ ssize_t desync(struct poolhd *pool,
                 break;
             #endif
             case DESYNC_OOB:
-                s = send_oob(sfd, 
+                s = send_oob(val,
                     buffer + lp, bfsize - lp, pos - lp, dp.oob_char);
                 break;
                 
@@ -614,10 +628,10 @@ ssize_t desync(struct poolhd *pool,
                 val->restore_ttl = 1;
                 
                 if (part.m == DESYNC_DISOOB) 
-                    s = send_oob(sfd, 
+                    s = send_oob(val,
                         buffer + lp, bfsize - lp, pos - lp, dp.oob_char);
                 else 
-                    s = send(sfd, buffer + lp, pos - lp, 0);
+                    s = desync_send(val, buffer + lp, pos - lp, 0);
                 
                 if (s < 0) {
                     uniperror("send");
@@ -627,7 +641,7 @@ ssize_t desync(struct poolhd *pool,
             case DESYNC_SPLIT:
             case DESYNC_NONE:
             default:
-                s = send(sfd, buffer + lp, pos - lp, 0);
+                s = desync_send(val, buffer + lp, pos - lp, 0);
                 break;
         }
         LOG(LOG_S, "split: pos=%ld-%ld (%zd), m: %s\n", lp, pos, s, demode_str[part.m]);
@@ -665,13 +679,15 @@ ssize_t desync(struct poolhd *pool,
     // send all/rest
     if (lp < n) {
         LOG((lp ? LOG_S : LOG_L), "send: pos=%ld-%zd\n", lp, n);
-        if (send(sfd, buffer + lp, n - lp, 0) < 0) {
+        ssize_t sent = desync_send(val, buffer + lp, n - lp, 0);
+        if (sent < 0) {
             if (get_e() == EAGAIN) {
                 return lp - offset;
             }
             uniperror("send");
             return -1;
         }
+        return lp + sent - offset;
     }
     return n - offset;
 }

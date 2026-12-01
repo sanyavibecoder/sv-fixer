@@ -22,6 +22,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import java.util.Locale
@@ -33,13 +34,17 @@ internal class SettingsScreen(
     private val addProxy: () -> Unit,
     private val shareReport: (String) -> Unit,
     private val checkUpdates: () -> Unit,
+    private val openServiceHelp: () -> Unit,
+    private val interfaceEffects: InterfaceEffects,
+    private val onInterfaceEffectChanged: () -> Unit,
     private val onHomeShown: () -> Unit,
 ) {
     private enum class Page(val title: Int) {
         SETTINGS(R.string.brand_name),
+        CUSTOMIZATION(R.string.settings_customization),
         DOMAIN(R.string.relay_settings),
         DOMAIN_HELP(R.string.settings_domain_help_title),
-        CHECK(R.string.settings_check),
+        CHECK(R.string.diagnostic_title),
         REPORT(R.string.report_settings),
         ABOUT(R.string.settings_about),
     }
@@ -74,7 +79,10 @@ internal class SettingsScreen(
 
     fun show() = open(Page.SETTINGS)
 
-    fun diagnostics() = open(Page.CHECK)
+    fun diagnostics() {
+        Diagnostics.runProbes(activity)
+        open(Page.CHECK)
+    }
 
     fun showUpdateFeedback(message: String, checking: Boolean = false) {
         updateFeedback = message
@@ -93,7 +101,10 @@ internal class SettingsScreen(
     fun back(): Boolean {
         if (history.isEmpty()) return false
         hideKeyboard()
-        if (history.removeAt(history.lastIndex).page == Page.DOMAIN) domainDraft = null
+        when (history.removeAt(history.lastIndex).page) {
+            Page.DOMAIN -> domainDraft = null
+            else -> Unit
+        }
         render()
         return true
     }
@@ -109,7 +120,13 @@ internal class SettingsScreen(
         val saved = state?.getStringArrayList(STATE_PAGES).orEmpty()
         val scroll = state?.getIntArray(STATE_SCROLL) ?: intArrayOf()
         saved.forEachIndexed { index, name ->
-            history.add(Entry(Page.valueOf(name), scroll.getOrElse(index) { 0 }))
+            when (name) {
+                "DIAGNOSTIC_SERVICE" -> history.add(Entry(Page.CHECK))
+                "YOUTUBE_SYMPTOM", "SERVICE_SAMPLE" -> Unit
+                else -> Page.entries.find { it.name == name }?.let {
+                    history.add(Entry(it, scroll.getOrElse(index) { 0 }))
+                }
+            }
         }
         domainDraft = state?.getString(STATE_DOMAIN)
         if (history.isNotEmpty()) render()
@@ -162,6 +179,7 @@ internal class SettingsScreen(
         val body = view.findViewById<LinearLayout>(R.id.settingsBody)
         when (entry.page) {
             Page.SETTINGS -> buildSettings(body)
+            Page.CUSTOMIZATION -> buildCustomization(body)
             Page.DOMAIN -> buildDomain(body)
             Page.DOMAIN_HELP -> buildDomainHelp(body)
             Page.CHECK -> buildCheck(body)
@@ -179,34 +197,59 @@ internal class SettingsScreen(
 
     private fun buildSettings(body: LinearLayout) {
         body.append(label(R.string.fixer_settings, 28f, heading = true))
-        val hasRelay = FixVpnService.tgDomain(activity).isNotEmpty()
+        body.group(12,
+            Row(R.drawable.ic_settings, R.string.settings_customization, string(R.string.settings_customization_subtitle)) {
+                open(Page.CUSTOMIZATION)
+            },
+        )
         body.section(R.string.settings_network,
             Row(R.drawable.ic_settings_globe, R.string.relay_settings, string(R.string.settings_domain_subtitle)) {
                 open(Page.DOMAIN)
             },
-            Row(R.drawable.ic_telegram, R.string.telegram_add_proxy,
-                string(if (hasRelay) R.string.settings_telegram_subtitle else R.string.settings_telegram_needs_domain),
-                external = hasRelay,
-            ) { if (hasRelay) addProxy() else open(Page.DOMAIN) },
+            Row(R.drawable.ic_telegram, R.string.telegram_add_proxy, string(R.string.settings_telegram_subtitle),
+                external = true, click = addProxy),
         )
         body.section(R.string.settings_support,
-            Row(R.drawable.ic_settings_probe, R.string.settings_check, string(R.string.settings_check_subtitle)) {
-                open(Page.CHECK)
-            },
-            Row(R.drawable.ic_settings_report, R.string.report_settings, string(R.string.settings_report_subtitle)) {
+            Row(R.drawable.ic_settings_probe, R.string.diagnostic_title, string(R.string.diagnostic_subtitle),
+                click = ::diagnostics),
+            Row(R.drawable.ic_settings_report, R.string.settings_report_send, string(R.string.settings_report_subtitle)) {
                 open(Page.REPORT)
+            },
+            Row(R.drawable.ic_settings_chat, R.string.settings_admin, string(R.string.settings_admin_handle), external = true) {
+                openLink(R.string.settings_admin_deeplink, R.string.settings_admin_url)
             },
         )
         body.section(R.string.settings_project,
             Row(R.drawable.ic_info, R.string.settings_about, version) { open(Page.ABOUT) },
         )
+        addUpdateControls(body, top = 12)
+    }
+
+    private fun buildCustomization(body: LinearLayout) {
+        val card = inflater.inflate(R.layout.settings_customization, body, false)
+        card.findViewById<Switch>(R.id.particlesSwitch).apply {
+            isChecked = interfaceEffects.particlesEnabled
+            setOnCheckedChangeListener { _, checked ->
+                interfaceEffects.particlesEnabled = checked
+                onInterfaceEffectChanged()
+            }
+        }
+        card.findViewById<Switch>(R.id.snowSwitch).apply {
+            isChecked = interfaceEffects.snowEnabled
+            setOnCheckedChangeListener { _, checked ->
+                interfaceEffects.snowEnabled = checked
+                onInterfaceEffectChanged()
+            }
+        }
+        body.append(card)
     }
 
     private fun buildDomain(body: LinearLayout) {
         val view = inflater.inflate(R.layout.settings_domain, body, true)
         val input = view.findViewById<EditText>(R.id.domainInput)
         val note = view.findViewById<TextView>(R.id.domainNote)
-        input.setText(domainDraft ?: FixVpnService.tgDomain(activity))
+        val custom = FixVpnService.tgDomain(activity).takeIf { it != FixVpnService.DEFAULT_TG_DOMAIN }
+        input.setText(domainDraft ?: custom.orEmpty())
         input.setSelection(input.text.length)
         val save = {
             val domain = normalizeDomain(input.text.toString())
@@ -241,41 +284,91 @@ internal class SettingsScreen(
         }
         steps.append(label(R.string.settings_domain_help_download, 16f, heading = true))
         steps.append(label(R.string.settings_domain_help_download_detail), top = 5)
+        steps.append(label(R.string.settings_domain_help_deploy, 16f, heading = true), top = 18)
+        steps.append(label(R.string.settings_domain_help_deploy_detail), top = 5)
         steps.append(label(R.string.settings_domain_help_address, 16f, heading = true), top = 18)
         steps.append(label(R.string.settings_domain_help_address_detail), top = 5)
         body.append(steps)
+        body.append(button(R.string.relay_source) { openLink(R.string.relay_source_url) }, top = 16)
     }
 
     private fun buildCheck(body: LinearLayout) {
         body.append(label(R.string.settings_check_intro))
-        val status = label(R.string.settings_check_results, 16f, heading = true).apply {
+        val status = label(R.string.settings_check_running, 16f, heading = true).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         val results = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        val details = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        val toggleDetails = button(R.string.settings_probe_show_details, primary = false).apply {
+            setOnClickListener {
+                val expanded = details.visibility != View.VISIBLE
+                details.visibility = if (expanded) View.VISIBLE else View.GONE
+                setText(if (expanded) R.string.settings_probe_hide_details else R.string.settings_probe_show_details)
+            }
+        }
         val run = button(R.string.settings_check_start)
+        var displayed = emptyList<Pair<String, ProbeReading>>()
         fun refresh() {
             val running = Diagnostics.probesRunning()
             run.isEnabled = !running
             run.alpha = if (running) 0.65f else 1f
-            run.setText(if (running) R.string.settings_check_running else R.string.settings_check_start)
             val readings = if (running) emptyList() else Diagnostics.latestProbeResults(activity)
-            status.visibility = if (readings.isEmpty()) View.GONE else View.VISIBLE
-            results.removeAllViews()
-            readings.forEach { (host, reading) -> results.append(probeResult(host, reading), top = 8) }
-            if (running) run.afterProbes(::refresh)
+            run.setText(if (readings.isEmpty()) R.string.settings_check_start else R.string.settings_check_repeat)
+            val noNetwork = readings.isNotEmpty() && readings.all { it.second == ProbeReading.NoNetwork }
+            val summary = string(when {
+                running -> R.string.settings_check_running
+                noNetwork -> R.string.settings_check_no_network
+                readings.isEmpty() -> R.string.settings_check_no_results
+                else -> probeSummary(readings)
+            })
+            if (status.text != summary) status.text = summary
+            toggleDetails.visibility = if (readings.isEmpty() || noNetwork) View.GONE else View.VISIBLE
+            if (toggleDetails.visibility == View.GONE) {
+                details.visibility = View.GONE
+                toggleDetails.setText(R.string.settings_probe_show_details)
+            }
+            if (readings != displayed) {
+                displayed = readings
+                results.removeAllViews()
+                details.removeAllViews()
+                if (!noNetwork) {
+                    for (service in DiagnosticService.entries) {
+                        val hosts = DiagnosticFocus(service).hosts
+                        val serviceReadings = readings.filter { (host, _) -> host.removeSuffix("_aaaa") in hosts }
+                        if (serviceReadings.isEmpty()) continue
+                        results.append(label(service.title, heading = true), top = 10)
+                        results.append(label(probeSummary(serviceReadings), 14f), top = 2)
+                    }
+                    readings.forEach { (host, reading) -> details.append(probeResult(host, reading), top = 8) }
+                }
+            }
+            if (running) run.postDelayed({ if (run.isAttachedToWindow) refresh() }, 250)
         }
         run.setOnClickListener {
-            Diagnostics.runProbes(activity) {}
+            Diagnostics.runProbes(activity)
             refresh()
         }
-        body.append(run, top = 22)
+        body.append(status, top = 14)
+        body.append(results, top = 4)
+        body.append(button(R.string.help_report_title, click = openServiceHelp), top = 16)
+        body.append(run, top = 8)
+        body.append(toggleDetails, top = 8)
+        body.append(details)
         body.append(button(R.string.settings_report_open, primary = false) {
             if (history.getOrNull(history.lastIndex - 1)?.page == Page.REPORT) back()
             else open(Page.REPORT)
-        }, top = 8)
-        body.append(status, top = 20)
-        body.append(results)
+        }, top = 12)
         refresh()
+    }
+
+    private fun probeSummary(readings: List<Pair<String, ProbeReading>>): Int = when (summarizeProbes(readings)) {
+        ProbeSummary.PASSED -> R.string.settings_check_passed
+        ProbeSummary.FAILED -> R.string.settings_check_failed
+        ProbeSummary.INCOMPLETE -> R.string.settings_check_incomplete
+        ProbeSummary.FAILED_AND_INCOMPLETE -> R.string.settings_check_failed_and_incomplete
     }
 
     private fun probeResult(host: String, reading: ProbeReading): View = LinearLayout(activity).apply {
@@ -285,24 +378,26 @@ internal class SettingsScreen(
         val ipv6 = host.endsWith("_aaaa")
         val name = if (ipv6) activity.getString(R.string.settings_probe_ipv6, host.removeSuffix("_aaaa")) else host
         append(label(name, 15f, heading = true))
-        if (reading is ProbeReading.Skipped) {
+        if (reading == ProbeReading.NoNetwork) {
+            append(label(R.string.settings_check_no_network, 14f), top = 4)
+        } else if (reading == ProbeReading.Skipped) {
             append(label(R.string.settings_probe_skipped, 14f), top = 4)
         } else if (reading is ProbeReading.Measured) {
             val summary = when {
                 reading.deadlineExceeded -> string(R.string.settings_probe_incomplete)
-                ipv6 -> null
+                ipv6 -> string(R.string.settings_probe_ipv6_dns_only)
                 reading.connectAll == 0 -> string(R.string.settings_probe_no_address)
                 reading.connectChecked != null && reading.connectChecked < reading.connectAll -> activity.getString(
                     R.string.settings_probe_tcp_incomplete, reading.connectChecked, reading.connectAll, reading.connectOk,
                 )
-                reading.connectChecked == null && reading.connectOk < reading.connectAll -> activity.getString(
+                reading.connectChecked == null -> activity.getString(
                     R.string.settings_probe_tcp_legacy, reading.connectOk,
                 )
                 reading.connectOk == 0 -> activity.getString(R.string.settings_probe_tcp_failed, reading.connectAll)
                 reading.connectOk == reading.connectAll -> activity.getString(R.string.settings_probe_tcp_ok, reading.connectOk, reading.connectAll)
                 else -> activity.getString(R.string.settings_probe_tcp_partial, reading.connectOk, reading.connectAll)
             }
-            if (summary != null) append(label(summary, 14f), top = 4)
+            append(label(summary, 14f), top = 4)
             if (!reading.deadlineExceeded) {
                 val dns = activity.getString(R.string.settings_probe_dns_details, dnsStatus(reading.system), dnsStatus(reading.doh))
                 append(label(dns, 13f), top = 4)
@@ -341,9 +436,12 @@ internal class SettingsScreen(
         }
         body.append(progress, top = 12)
         body.append(send, top = 20)
+        body.append(button(R.string.report_open_chat, primary = false) {
+            openLink(R.string.settings_admin_deeplink, R.string.settings_admin_url)
+        }, top = 8)
         body.append(copy, top = 8)
         if (history.none { it.page == Page.CHECK }) {
-            body.append(button(R.string.settings_check, primary = false) { open(Page.CHECK) }, top = 4)
+            body.append(button(R.string.diagnostic_title, primary = false, click = ::diagnostics), top = 4)
         }
         val preview = TextView(activity).apply {
             setBackgroundResource(R.drawable.card)
@@ -359,7 +457,7 @@ internal class SettingsScreen(
             send.isEnabled = false
             send.alpha = 0.65f
             copy.isEnabled = false
-            preview.afterProbes {
+            preview.afterProbes(isRunning = Diagnostics::probesRunning) {
                 snapshot = report()
                 preview.text = snapshot
                 progress.visibility = View.GONE
@@ -370,9 +468,9 @@ internal class SettingsScreen(
         }
     }
 
-    private fun View.afterProbes(action: () -> Unit) {
-        if (Diagnostics.probesRunning()) {
-            postDelayed({ if (isAttachedToWindow) afterProbes(action) }, 250)
+    private fun View.afterProbes(isRunning: () -> Boolean, action: () -> Unit) {
+        if (isRunning()) {
+            postDelayed({ if (isAttachedToWindow) afterProbes(isRunning, action) }, 250)
         } else {
             action()
         }
@@ -389,20 +487,13 @@ internal class SettingsScreen(
             text = version
             gravity = Gravity.CENTER
         }, top = 4)
-        if (Updater.enabled) {
-            val check = button(R.string.settings_update_check, click = checkUpdates)
-            val feedback = label(R.string.settings_update_running).apply {
-                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-            }
-            body.append(check, top = 24)
-            body.append(feedback, top = 8)
-            updateButton = check
-            updateStatus = feedback
-            refreshUpdateFeedback()
-        }
+        addUpdateControls(body, top = 24)
         body.group(top = 28,
             Row(R.drawable.ic_settings_external, R.string.settings_source, "GitHub", external = true) {
-                openLink(R.string.project_url)
+                openLink(R.string.relay_source_url)
+            },
+            Row(R.drawable.ic_settings_external, R.string.settings_source, "GitFlic", external = true) {
+                openLink(R.string.settings_gitflic_url)
             },
             Row(R.drawable.ic_settings_report, R.string.settings_license, string(R.string.settings_license_mit), external = true) {
                 openLink(R.string.settings_license_url)
@@ -410,14 +501,30 @@ internal class SettingsScreen(
         )
     }
 
+    private fun addUpdateControls(body: LinearLayout, top: Int) {
+        val check = button(R.string.settings_update_check, click = checkUpdates)
+        val feedback = label(R.string.settings_update_running).apply {
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
+        body.append(check, top = top)
+        body.append(feedback, top = 8)
+        updateButton = check
+        updateStatus = feedback
+        refreshUpdateFeedback()
+    }
+
     private fun report() = Diagnostics.buildReport(activity, FixVpnService.running)
 
-    private fun openLink(link: Int) {
-        try {
-            activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(string(link))))
-        } catch (_: ActivityNotFoundException) {
-            Toast.makeText(activity, R.string.settings_link_unavailable, Toast.LENGTH_SHORT).show()
+    private fun openLink(vararg links: Int) {
+        for (link in links) {
+            try {
+                activity.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(string(link))))
+                return
+            } catch (_: ActivityNotFoundException) {
+                // Try the browser fallback if there is one.
+            }
         }
+        Toast.makeText(activity, R.string.settings_link_unavailable, Toast.LENGTH_SHORT).show()
     }
 
     private fun label(text: Int, size: Float = 15f, heading: Boolean = false) = label(string(text), size, heading)
@@ -439,13 +546,17 @@ internal class SettingsScreen(
     }
 
     private fun LinearLayout.section(title: Int, vararg rows: Row) {
+        sectionHeading(title)
+        group(8, *rows)
+    }
+
+    private fun LinearLayout.sectionHeading(title: Int) {
         append(label(title, 12f, heading = true).apply {
             setTextColor(activity.getColor(R.color.settings_secondary))
             letterSpacing = 0.08f
             isAllCaps = true
             setPaddingRelative(dp(4), 0, 0, 0)
         }, top = 22)
-        group(8, *rows)
     }
 
     private fun LinearLayout.group(top: Int, vararg rows: Row) {

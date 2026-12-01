@@ -17,6 +17,7 @@ class DiagnosticsTest {
 
     @Test fun distinguishesSkippedAndUnfinishedProbesFromDnsTimeouts() {
         assertEquals(ProbeReading.Skipped, parseProbeReading("skip"))
+        assertEquals(ProbeReading.NoNetwork, parseProbeReading("no_network"))
         val unfinished = parseProbeReading("sys:timeout/0/0ms doh:timeout/0/0ms tcp:0/0") as ProbeReading.Measured
         assertTrue(unfinished.deadlineExceeded)
         val measured = parseProbeReading("sys:timeout/0/3000ms doh:timeout/0/3000ms tcp:0/0") as ProbeReading.Measured
@@ -42,6 +43,21 @@ class DiagnosticsTest {
         assertEquals("probe.www_youtube_com=sys:noerror/4/10ms doh:noerror/4/10ms tcp:1/2 via:doh total:4", line)
         assertEquals(ProbeReading.Measured(dns, dns, 1, 4, "doh", 2), parseProbeReading(line.substringAfter('=')))
         assertNull(parseProbeReading(line.substringAfter('=').replace("total:4", "total:1")))
+    }
+
+    @Test fun summarizesDnsTcpFailuresAndIncompleteChecksSeparately() {
+        val host = "tr.rbxcdn.com"
+        val aaaa = "${host}_aaaa"
+        val dns = DnsOutcome("noerror", 3, 12)
+        val failed = DnsOutcome("timeout", 0, 3000)
+        val success = ProbeReading.Measured(dns, dns, 3, 3, "doh", 3)
+        val ipv6 = ProbeReading.Measured(dns.copy(answers = 0), dns, 0, 0, null)
+        assertEquals(ProbeSummary.PASSED, summarizeProbes(listOf(host to success, aaaa to ipv6)))
+        assertEquals(ProbeSummary.FAILED, summarizeProbes(listOf(host to success, aaaa to ipv6.copy(doh = failed))))
+        assertEquals(ProbeSummary.INCOMPLETE, summarizeProbes(listOf(host to success, aaaa to ProbeReading.Skipped)))
+        assertEquals(ProbeSummary.INCOMPLETE, summarizeProbes(listOf(host to success.copy(connectChecked = null))))
+        assertEquals(ProbeSummary.INCOMPLETE, summarizeProbes(listOf(host to ipv6)))
+        assertEquals(ProbeSummary.FAILED_AND_INCOMPLETE, summarizeProbes(listOf(host to success.copy(connectOk = 1, connectChecked = 2))))
     }
 
     @Test fun errorCodesAreFixedVocabulary() {
@@ -136,15 +152,30 @@ class DiagnosticsTest {
     }
 
     @Test fun hostSkippedByBudgetRendersSkipNotTimeout() {
-        assertEquals(listOf("probe.t0_rbxcdn_com=skip"), Diagnostics.fallbackLines("t0.rbxcdn.com", false))
-        assertEquals(listOf("probe.game_assets_clashroyaleapp_com=skip"), Diagnostics.fallbackLines("game-assets.clashroyaleapp.com", false))
+        assertEquals(listOf("probe.t0_rbxcdn_com=skip"), Diagnostics.completeProbeLines("t0.rbxcdn.com", emptyMap(), emptySet()))
+        assertEquals(listOf("probe.game_assets_clashroyaleapp_com=skip"), Diagnostics.completeProbeLines("game-assets.clashroyaleapp.com", emptyMap(), emptySet()))
         assertEquals(
             listOf("probe.tr_rbxcdn_com=skip", "probe.tr_rbxcdn_com_aaaa=skip"),
-            Diagnostics.fallbackLines("tr.rbxcdn.com", false),
+            Diagnostics.completeProbeLines("tr.rbxcdn.com", emptyMap(), emptySet()),
         )
         assertEquals(
             "probe.t0_rbxcdn_com=sys:timeout/0/0ms doh:timeout/0/0ms tcp:0/0",
-            Diagnostics.fallbackLines("t0.rbxcdn.com", true).single(),
+            Diagnostics.completeProbeLines("t0.rbxcdn.com", emptyMap(), setOf("t0.rbxcdn.com")).single(),
+        )
+    }
+
+    @Test fun keepsMeasuredIpv4WhenTheAaaaCheckExhaustsTheBudget() {
+        val host = "tr.rbxcdn.com"
+        val dns = DnsOutcome("noerror", 3, 20)
+        val result = probeLine(host, dns, dns, 3, 3, "doh", 3)
+        val measured = mapOf(host to result)
+        assertEquals(
+            listOf(result, "probe.tr_rbxcdn_com_aaaa=sys:timeout/0/0ms doh:timeout/0/0ms tcp:0/0"),
+            Diagnostics.completeProbeLines(host, measured, setOf(host, "${host}_aaaa")),
+        )
+        assertEquals(
+            listOf(result, "probe.tr_rbxcdn_com_aaaa=skip"),
+            Diagnostics.completeProbeLines(host, measured, setOf(host)),
         )
     }
 }

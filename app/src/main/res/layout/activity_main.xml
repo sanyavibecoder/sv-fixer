@@ -1,6 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent">
+
 <!-- scrolls only where the screen is too short for it (small phones, large font scale) -->
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+<ScrollView
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@color/bg_dark"
@@ -18,9 +22,22 @@
         android:fontFamily="@font/unbounded_bold"
         android:gravity="center"
         android:letterSpacing="0.3"
+        android:maxLines="1"
+        android:ellipsize="end"
+        android:paddingHorizontal="64dp"
         android:text="@string/brand_name"
         android:textColor="@color/text_primary"
         android:textSize="18sp" />
+
+    <Button
+        android:id="@+id/updateApp"
+        style="@style/SettingsButton"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginHorizontal="16dp"
+        android:accessibilityLiveRegion="polite"
+        android:text="@string/update_app"
+        android:visibility="gone" />
 
     <Space
         android:layout_width="match_parent"
@@ -28,22 +45,36 @@
         android:layout_weight="1" />
 
     <FrameLayout
-        android:id="@+id/toggle"
-        android:layout_width="196dp"
-        android:layout_height="196dp"
-        android:layout_gravity="center_horizontal"
-        android:background="@drawable/btn_core"
-        android:clickable="true"
-        android:contentDescription="Включить SV Fixer"
-        android:focusable="true">
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content">
 
-        <ImageView
-            android:id="@+id/mascot"
-            android:layout_width="132dp"
-            android:layout_height="100dp"
+        <com.october.fixer.DotRingView
+            android:id="@+id/interfaceParticles"
+            android:layout_width="300dp"
+            android:layout_height="300dp"
             android:layout_gravity="center"
+            android:background="@drawable/glow"
             android:importantForAccessibility="no"
-            android:src="@drawable/mascot" />
+            android:visibility="gone" />
+
+        <FrameLayout
+            android:id="@+id/toggle"
+            android:layout_width="196dp"
+            android:layout_height="196dp"
+            android:layout_gravity="center"
+            android:background="@drawable/btn_core"
+            android:clickable="true"
+            android:contentDescription="Включить SV Fixer"
+            android:focusable="true">
+
+            <ImageView
+                android:id="@+id/mascot"
+                android:layout_width="132dp"
+                android:layout_height="100dp"
+                android:layout_gravity="center"
+                android:importantForAccessibility="no"
+                android:src="@drawable/mascot" />
+        </FrameLayout>
     </FrameLayout>
 
     <TextView
@@ -68,24 +99,6 @@
         android:textSize="13sp"
         android:visibility="gone" />
 
-    <TextView
-        android:id="@+id/proxyHint"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginHorizontal="24dp"
-        android:layout_marginTop="10dp"
-        android:accessibilityLiveRegion="polite"
-        android:background="@drawable/card"
-        android:clickable="true"
-        android:focusable="true"
-        android:gravity="center"
-        android:minHeight="48dp"
-        android:padding="12dp"
-        android:text="@string/telegram_proxy_first_use"
-        android:textColor="@color/text_primary"
-        android:textSize="14sp"
-        android:visibility="gone" />
-
     <Space
         android:layout_width="match_parent"
         android:layout_height="0dp"
@@ -101,6 +114,26 @@
         android:orientation="vertical"
         android:paddingHorizontal="20dp"
         android:paddingVertical="8dp">
+
+        <Switch
+            android:id="@+id/tgSwitch"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:background="?android:attr/selectableItemBackground"
+            android:fontFamily="@font/inter_medium"
+            android:gravity="center_vertical"
+            android:minHeight="64dp"
+            android:saveEnabled="false"
+            android:text="@string/diagnostic_telegram"
+            android:textColor="@color/text_primary"
+            android:textSize="17sp"
+            android:thumbTint="@color/switch_thumb"
+            android:trackTint="@color/switch_track" />
+
+        <View
+            android:layout_width="match_parent"
+            android:layout_height="1dp"
+            android:background="#1E1E22" />
 
         <LinearLayout
             android:id="@+id/mm2Row"
@@ -151,44 +184,77 @@
 
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="56dp"
+        android:layout_height="wrap_content"
+        android:baselineAligned="false"
+        android:gravity="center_vertical"
         android:layout_marginStart="16dp"
         android:layout_marginEnd="16dp"
         android:layout_marginBottom="20dp"
         android:orientation="horizontal">
 
         <LinearLayout
-            android:id="@+id/project"
+            android:id="@+id/author"
             android:layout_width="0dp"
-            android:layout_height="match_parent"
+            android:layout_height="wrap_content"
             android:layout_weight="1"
             android:background="@drawable/pill"
             android:clickable="true"
             android:focusable="true"
             android:gravity="center"
+            android:minHeight="56dp"
             android:orientation="horizontal">
 
             <ImageView
                 android:layout_width="18dp"
                 android:layout_height="18dp"
                 android:importantForAccessibility="no"
-                android:src="@drawable/ic_settings_external" />
+                android:src="@drawable/ic_telegram" />
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="10dp"
+                android:layout_marginStart="6dp"
                 android:fontFamily="@font/inter_medium"
-                android:text="@string/settings_source"
+                android:text="Автор"
+                android:textColor="@color/text_primary"
+                android:textSize="16sp" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:id="@+id/donate"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:layout_weight="1"
+            android:background="@drawable/pill"
+            android:clickable="true"
+            android:contentDescription="Поддержать"
+            android:focusable="true"
+            android:gravity="center"
+            android:minHeight="56dp"
+            android:orientation="horizontal">
+
+            <ImageView
+                android:layout_width="18dp"
+                android:layout_height="18dp"
+                android:importantForAccessibility="no"
+                android:src="@drawable/ic_heart" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="6dp"
+                android:fontFamily="@font/inter_medium"
+                android:text="Донат"
                 android:textColor="@color/text_primary"
                 android:textSize="16sp" />
         </LinearLayout>
 
         <FrameLayout
             android:id="@+id/settings"
-            android:layout_width="56dp"
-            android:layout_height="match_parent"
-            android:layout_marginStart="10dp"
+            android:layout_width="48dp"
+            android:layout_height="56dp"
+            android:layout_marginStart="8dp"
             android:background="@drawable/pill"
             android:clickable="true"
             android:contentDescription="@string/fixer_settings"
@@ -204,3 +270,28 @@
     </LinearLayout>
 </LinearLayout>
 </ScrollView>
+
+    <TextView
+        android:id="@+id/helpReport"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:layout_gravity="top|end"
+        android:layout_marginTop="8dp"
+        android:layout_marginEnd="12dp"
+        android:background="@drawable/help_button"
+        android:clickable="true"
+        android:contentDescription="@string/help_report_title"
+        android:focusable="true"
+        android:fontFamily="@font/inter_medium"
+        android:gravity="center"
+        android:text="@string/help_report_symbol"
+        android:textColor="@color/text_primary"
+        android:textSize="24sp" />
+
+    <com.october.fixer.SnowView
+        android:id="@+id/interfaceSnow"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:importantForAccessibility="no"
+        android:visibility="gone" />
+</FrameLayout>

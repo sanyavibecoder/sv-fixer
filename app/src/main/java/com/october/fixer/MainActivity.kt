@@ -11,22 +11,27 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.database.ContentObserver
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.graphics.Color
 import android.graphics.drawable.AnimatedVectorDrawable
 import android.graphics.drawable.ColorDrawable
+import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
+import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import java.io.IOException
@@ -38,11 +43,22 @@ class MainActivity : Activity() {
     private lateinit var mascot: ImageView
     private lateinit var status: TextView
     private lateinit var hint: TextView
-    private lateinit var proxyHint: TextView
+    private lateinit var tgSwitch: Switch
+    private lateinit var updateButton: View
     private lateinit var mm2Sub: TextView
     private lateinit var settingsScreen: SettingsScreen
+    private lateinit var interfaceEffects: InterfaceEffects
+    private lateinit var dotRing: DotRingView
+    private lateinit var snow: SnowView
+    private lateinit var helpReport: HelpReportFlow
+    private lateinit var helpSpotlight: HelpSpotlight
+    private lateinit var helpButton: View
     private var pickInProgress = false
     private var reportToSave: String? = null
+
+    private val animationSettingsObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) = renderInterfaceEffects()
+    }
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) = render()
@@ -52,33 +68,63 @@ class MainActivity : Activity() {
 
     private var look: Look? = null
     private var connecting = false
+    private var vpnConsentPending = false
+    private var vpnConsentHelpId: String? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         reportToSave = savedInstanceState?.getString(STATE_REPORT_TO_SAVE)
+        vpnConsentPending = savedInstanceState?.getBoolean(STATE_VPN_CONSENT) == true
+        vpnConsentHelpId = savedInstanceState?.getString(STATE_VPN_CONSENT_HELP_ID)
+        manualUpdateRequested = savedInstanceState?.getBoolean(STATE_MANUAL_UPDATE) == true
+        connecting = vpnConsentPending
         setContentView(R.layout.activity_main)
         button = findViewById(R.id.toggle)
         mascot = findViewById(R.id.mascot)
         status = findViewById(R.id.status)
         hint = findViewById(R.id.hint)
-        proxyHint = findViewById(R.id.proxyHint)
-        findViewById<View>(R.id.project).setOnClickListener {
-            try {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(getString(R.string.project_url))))
-            } catch (_: ActivityNotFoundException) {
-                Toast.makeText(this, R.string.settings_link_unavailable, Toast.LENGTH_SHORT).show()
+        setupTelegram()
+        updateButton = findViewById(R.id.updateApp)
+        updateButton.setOnClickListener { availableUpdate?.let(::openUpdate) }
+        findViewById<View>(R.id.author).setOnClickListener {
+            // straight into Telegram if it is installed, otherwise the browser (no app chooser)
+            for (url in listOf(AUTHOR_TG, getString(R.string.author_telegram_url))) {
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                    break
+                } catch (_: Exception) {
+                }
             }
         }
-        settingsScreen = SettingsScreen(
-            this, findViewById<FrameLayout>(android.R.id.content), ::saveDomain, ::addProxyToTelegram, ::confirmReportShare,
-            checkUpdates = { checkUpdate(manual = true) }, onHomeShown = ::render,
+        findViewById<View>(R.id.donate).setOnClickListener { askDonate() }
+        val host = findViewById<FrameLayout>(android.R.id.content)
+        interfaceEffects = InterfaceEffects(this)
+        dotRing = findViewById(R.id.interfaceParticles)
+        snow = findViewById(R.id.interfaceSnow)
+        renderInterfaceEffects()
+        helpButton = findViewById(R.id.helpReport)
+        helpReport = HelpReportFlow(
+            this, ::requestVpnStart, { vpnConsentPending && vpnConsentHelpId == it }, ::vpnStartTimedOut,
+            ::shareReportInTelegram, ::saveReport, ::openReportAdminChat,
         )
-        findViewById<View>(R.id.settings).setOnClickListener { showSettings() }
-        proxyHint.setOnClickListener { showSettings() }
+        helpReport.restore(savedInstanceState)
+        helpSpotlight = HelpSpotlight(this, host, helpButton, ::openHelpReport)
+        helpButton.setOnClickListener { openHelpReport() }
+        helpButton.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> showHelpIntro() }
+        settingsScreen = SettingsScreen(
+            this, host, ::saveDomain, ::enableTelegramProxy, ::confirmReportShare,
+            checkUpdates = { checkUpdate(manual = true) }, openServiceHelp = ::openHelpReport,
+            interfaceEffects = interfaceEffects, onInterfaceEffectChanged = ::renderInterfaceEffects, onHomeShown = {
+                render()
+                showHelpIntro()
+            },
+        )
+        findViewById<View>(R.id.settings).setOnClickListener { settingsScreen.show() }
         settingsScreen.restoreState(savedInstanceState)
         mm2Sub = findViewById(R.id.mm2Sub)
         findViewById<View>(R.id.mm2Row).setOnClickListener { showServerPicker() }
         button.setOnClickListener { onToggle() }
+        UpdateMonitor.schedule(this)
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -88,6 +134,7 @@ class MainActivity : Activity() {
 
     override fun onStart() {
         super.onStart()
+        helpReport.startWatchingConnections()
         val f = IntentFilter(FixVpnService.ACTION_STATE)
         if (Build.VERSION.SDK_INT >= 33) {
             registerReceiver(receiver, f, Context.RECEIVER_NOT_EXPORTED)
@@ -95,33 +142,60 @@ class MainActivity : Activity() {
             registerReceiver(receiver, f)
         }
         if (!FixVpnService.running) Diagnostics.noteServiceKilled(this)
+        checkUpdate(manual = manualUpdateRequested)
     }
 
     override fun onStop() {
+        helpReport.saveDraft()
+        helpReport.stopWatchingConnections()
         unregisterReceiver(receiver)
         super.onStop()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString(STATE_REPORT_TO_SAVE, reportToSave)
+        outState.putBoolean(STATE_VPN_CONSENT, vpnConsentPending)
+        outState.putString(STATE_VPN_CONSENT_HELP_ID, vpnConsentHelpId)
+        outState.putBoolean(STATE_MANUAL_UPDATE, manualUpdateRequested || pendingManualUpdate)
+        helpReport.saveState(outState)
         settingsScreen.saveState(outState)
         super.onSaveInstanceState(outState)
     }
 
     @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
     override fun onBackPressed() {
-        if (!settingsScreen.back()) super.onBackPressed()
+        if (!helpSpotlight.dismiss() && !settingsScreen.back()) super.onBackPressed()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus || !resumed || !::helpReport.isInitialized) return
+        if (!helpReport.resume()) showHelpIntro()
+    }
+
+    override fun onDestroy() {
+        helpReport.destroy()
+        super.onDestroy()
     }
 
     override fun onResume() {
         super.onResume()
         resumed = true
+        contentResolver.registerContentObserver(
+            Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), false, animationSettingsObserver,
+        )
+        renderInterfaceEffects()
+        UpdateMonitor.clearInstalled(this)
         privateDnsBlocked = NetworkFacts.privateDnsBlocks(this)
         render()
+        showHelpIntro()
         Mm2.last?.let { mm2Sub.text = "Последний: $it" }
         handleServerRetry(intent)
-        pendingUpdate?.let { pendingUpdate = null; askUpdate(it) }
-        checkUpdate()
+        if (pendingManualUpdate) {
+            pendingManualUpdate = false
+            availableUpdate?.let(::openUpdate)
+        }
+        helpReport.hostResumed()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -130,31 +204,29 @@ class MainActivity : Activity() {
         handleServerRetry(intent)
     }
 
-    /** Automatic checks are throttled. A manual check can use an automatic request still in flight. */
+    /** A manual check can use the foreground request still in flight. */
     private fun checkUpdate(manual: Boolean = false) {
-        if (!Updater.enabled) return
-        val now = System.currentTimeMillis()
-        if (!manual && now - lastUpdateCheck < UPDATE_CHECK_MS) return
         if (manual) {
             manualUpdateRequested = true
             settingsScreen.showUpdateFeedback(getString(R.string.settings_update_running), checking = true)
         }
         if (updateCheckInProgress) return
-        updateCheckInProgress = true
-        lastUpdateCheck = now
-        val current = packageManager.getPackageInfo(packageName, 0).longVersionCode.toInt()
-        Thread({
-            val result = Updater.check(current)
-            runOnUiThread { finishUpdateCheck(result) }
-        }, "update-check").start()
+        updateCheckInProgress = UpdateMonitor.check(this, skipInterval = true, done = ::finishUpdateCheck)
     }
 
     private fun finishUpdateCheck(result: Updater.CheckResult) {
         updateCheckInProgress = false
         val manual = manualUpdateRequested
         manualUpdateRequested = false
-        val active = resumed && !isFinishing && !isDestroyed
-        if (manual && !isDestroyed) {
+        if (isFinishing || isDestroyed) return
+        when (result) {
+            is Updater.CheckResult.Available -> availableUpdate = result.release
+            Updater.CheckResult.Current -> availableUpdate = null
+            else -> Unit
+        }
+        updateButton.visibility = if (availableUpdate == null) View.GONE else View.VISIBLE
+
+        if (manual) {
             val message = when (result) {
                 is Updater.CheckResult.Available -> getString(R.string.settings_update_available, result.release.name)
                 Updater.CheckResult.Current -> getString(R.string.settings_update_current)
@@ -165,65 +237,56 @@ class MainActivity : Activity() {
                 is Updater.CheckResult.HttpFailure -> getString(R.string.settings_update_http_error, result.code)
             }
             settingsScreen.showUpdateFeedback(message)
-        }
-        if (result is Updater.CheckResult.Available) {
-            val release = result.release
-            val prefs = getSharedPreferences(FixVpnService.PREFS, MODE_PRIVATE)
-            val putOff = prefs.getInt(KEY_UPDATE_LATER, 0) == release.code &&
-                System.currentTimeMillis() - prefs.getLong(KEY_UPDATE_LATER_AT, 0) < UPDATE_LATER_MS
-            if (manual || !putOff) {
-                if (active) askUpdate(release) else pendingUpdate = release
+            if (result is Updater.CheckResult.Available) {
+                if (resumed) openUpdate(result.release) else pendingManualUpdate = true
             }
+        } else if (result is Updater.CheckResult.Available && shouldOfferOnEntry(result.release.code)) {
+            // On entry the update window opens by itself; returning from YouTube or a game within the hour does not repeat it.
+            lastEntryOffer = result.release.code to SystemClock.elapsedRealtime()
+            if (resumed && !vpnConsentPending) openUpdate(result.release) else pendingManualUpdate = true
         }
     }
 
-    private fun askUpdate(r: Updater.Release) {
-        val view = layoutInflater.inflate(R.layout.dialog_update, null)
-        val d = cardDialog(view)
-        val go = view.findViewById<TextView>(R.id.updateGo)
-        val notes = view.findViewById<TextView>(R.id.updateNotes)
-        view.findViewById<TextView>(R.id.updateTitle).text = "Вышел ${getString(R.string.app_name)} ${r.name}"
-        notes.text = r.notes.ifEmpty { "Настройки и прокси Telegram сохранятся." }
-        var busy = false
-        go.setOnClickListener {
-            if (busy) return@setOnClickListener
-            if (!packageManager.canRequestPackageInstalls()) {
-                // one-time switch in system settings; the dialog stays open for the second tap
-                try {
-                    startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
-                } catch (_: Exception) {
-                }
-                Toast.makeText(this, "Разреши установку из SV Fixer и нажми «Обновить» ещё раз", Toast.LENGTH_LONG).show()
-                return@setOnClickListener
-            }
-            busy = true
-            buzz(VibrationEffect.EFFECT_TICK, 15)
-            go.text = "Загружаю…"
-            Thread({
-                try {
-                    val apk = Updater.download(this, r) { p -> runOnUiThread { go.text = "Загружаю… $p%" } }
-                    Updater.install(this, apk)
-                    runOnUiThread { d.dismiss() }
-                } catch (e: Exception) {
-                    runOnUiThread {
-                        busy = false
-                        go.text = "Повторить"
-                        notes.text = "Не загрузилось: ${e.message}. Проверь интернет и попробуй снова."
-                    }
-                }
-            }, "update-download").start()
-        }
-        view.findViewById<View>(R.id.updateLater).setOnClickListener {
-            getSharedPreferences(FixVpnService.PREFS, MODE_PRIVATE).edit()
-                .putInt(KEY_UPDATE_LATER, r.code).putLong(KEY_UPDATE_LATER_AT, System.currentTimeMillis()).apply()
-            d.dismiss()
-        }
-        d.show()
+    private fun shouldOfferOnEntry(code: Int): Boolean {
+        val (offered, at) = lastEntryOffer ?: return true
+        return offered != code || SystemClock.elapsedRealtime() - at >= ENTRY_OFFER_GAP_MS
+    }
+
+    private fun openUpdate(release: Updater.Release) {
+        if (resumed && !isFinishing && !isDestroyed) startActivity(UpdateActivity.offer(this, release))
     }
 
     override fun onPause() {
+        helpReport.hostPaused()
         resumed = false
+        contentResolver.unregisterContentObserver(animationSettingsObserver)
+        renderInterfaceEffects()
         super.onPause()
+    }
+
+    private fun renderInterfaceEffects() {
+        val systemMotion = Settings.Global.getFloat(contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
+        val animate = systemMotion && resumed
+        renderButtonAppearance()
+        dotRing.setMotionEnabled(animate)
+        snow.visibility = if (interfaceEffects.snowEnabled && systemMotion) View.VISIBLE else View.GONE
+        snow.setMotionEnabled(animate)
+    }
+
+    private fun renderButtonAppearance() {
+        val particlesEnabled = interfaceEffects.particlesEnabled
+        val on = look == Look.ON
+        val showParticles = particlesEnabled && on
+        dotRing.visibility = when {
+            !particlesEnabled -> View.GONE
+            showParticles -> View.VISIBLE
+            else -> View.INVISIBLE
+        }
+        button.setBackgroundResource(when {
+            showParticles -> 0
+            on -> R.drawable.btn_core_on
+            else -> R.drawable.btn_core
+        })
     }
 
     private fun onToggle() {
@@ -233,22 +296,38 @@ class MainActivity : Activity() {
             connecting = false
             startService(Intent(this, FixVpnService::class.java).setAction(FixVpnService.ACTION_STOP))
         } else {
-            note = null
-            FixVpnService.lastError = null // the last attempt's error would cancel "connecting" in render()
-            connecting = true
-            render()
-            try {
-                val prep = VpnService.prepare(this)
-                if (prep != null) {
-                    startActivityForResult(prep, REQ_VPN)
-                } else {
-                    Diagnostics.recordVpnStage(this, "vpn_request", "ok")
-                    startVpn()
-                }
-            } catch (_: RuntimeException) {
-                vpnStartRejected()
-            }
+            requestVpnStart()
         }
+    }
+
+    private fun requestVpnStart(helpId: String? = null) {
+        if (FixVpnService.running || connecting || vpnConsentPending) return
+        note = null
+        FixVpnService.lastError = null // the last attempt's error would cancel "connecting" in render()
+        connecting = true
+        render()
+        if (!canContinueVpnStart(helpId)) return
+        try {
+            val prep = VpnService.prepare(this)
+            if (!canContinueVpnStart(helpId)) return
+            if (prep != null) {
+                vpnConsentHelpId = helpId
+                vpnConsentPending = true
+                startActivityForResult(prep, REQ_VPN)
+            } else {
+                Diagnostics.recordVpnStage(this, "vpn_request", "ok")
+                startVpn()
+            }
+        } catch (_: RuntimeException) {
+            vpnStartRejected()
+        }
+    }
+
+    private fun canContinueVpnStart(helpId: String?): Boolean {
+        if (helpId == null || helpReport.canStartVpn(helpId)) return true
+        connecting = false
+        render()
+        return false
     }
 
     private fun startVpn() {
@@ -262,8 +341,17 @@ class MainActivity : Activity() {
 
     private fun vpnStartRejected() {
         Diagnostics.recordVpnStage(this, "vpn_request", "start_rejected")
+        vpnConsentPending = false
+        vpnConsentHelpId = null
         connecting = false
         note = "Android не смог запустить VPN"
+        helpReport.startRejected()
+        render()
+    }
+
+    private fun vpnStartTimedOut() {
+        connecting = false
+        note = getString(R.string.help_collect_start_failed)
         render()
     }
 
@@ -278,6 +366,10 @@ class MainActivity : Activity() {
             return
         }
         if (requestCode != REQ_VPN) return
+        val helpId = vpnConsentHelpId
+        vpnConsentPending = false
+        vpnConsentHelpId = null
+        if (!canContinueVpnStart(helpId)) return
         if (resultCode == RESULT_OK) {
             Diagnostics.recordVpnStage(this, "vpn_request", "ok")
             startVpn()
@@ -285,6 +377,7 @@ class MainActivity : Activity() {
             Diagnostics.recordVpnStage(this, "vpn_request", "permission_missing")
             connecting = false
             note = "Разрешение на VPN не дано"
+            helpReport.startRejected(consentDenied = true)
         }
         render()
     }
@@ -294,7 +387,7 @@ class MainActivity : Activity() {
     private fun saveDomain(d: String) {
         val before = tgDomain()
         getSharedPreferences(FixVpnService.PREFS, MODE_PRIVATE).edit().apply {
-            if (d.isEmpty()) remove(FixVpnService.KEY_TG_DOMAIN)
+            if (d.isEmpty() || d == FixVpnService.DEFAULT_TG_DOMAIN) remove(FixVpnService.KEY_TG_DOMAIN)
             else putString(FixVpnService.KEY_TG_DOMAIN, d)
         }.apply()
         if (tgDomain() != before && FixVpnService.running) {
@@ -319,9 +412,9 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this, R.style.SettingsConfirmation)
             .setTitle(R.string.report_share_title)
             .setMessage(R.string.report_share_message)
-            .setNeutralButton(android.R.string.cancel, null)
+            .setNeutralButton(R.string.cancel, null)
             .setNegativeButton(R.string.report_save) { _, _ -> saveReport(report) }
-            .setPositiveButton(R.string.report_open_telegram) { _, _ -> shareReportInTelegram(report) }
+            .setPositiveButton(R.string.report_share_telegram) { _, _ -> shareReportInTelegram(report) }
             .show()
     }
 
@@ -345,14 +438,28 @@ class MainActivity : Activity() {
                 return
             } catch (_: ActivityNotFoundException) {
                 // Try the next Telegram client.
+            } catch (_: SecurityException) {
             }
         }
         AlertDialog.Builder(this, R.style.SettingsConfirmation)
             .setTitle(R.string.report_telegram_unavailable)
             .setMessage(R.string.report_manual_share)
-            .setNegativeButton(android.R.string.cancel, null)
+            .setNegativeButton(R.string.cancel, null)
+            .setNeutralButton(R.string.help_report_open_chat) { _, _ -> openReportAdminChat() }
             .setPositiveButton(R.string.report_save) { _, _ -> saveReport(report) }
             .show()
+    }
+
+    private fun openReportAdminChat() {
+        for (link in listOf("tg://resolve?domain=$REPORT_ADMIN", "https://t.me/$REPORT_ADMIN")) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(link)))
+                return
+            } catch (_: ActivityNotFoundException) {
+            } catch (_: SecurityException) {
+            }
+        }
+        Toast.makeText(this, R.string.settings_link_unavailable, Toast.LENGTH_SHORT).show()
     }
 
     private fun saveReport(report: String) {
@@ -385,6 +492,22 @@ class MainActivity : Activity() {
                 if (!isDestroyed) Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
             }
         }.start()
+    }
+
+    private fun askDonate() {
+        val view = layoutInflater.inflate(R.layout.dialog_donate, null)
+        val d = cardDialog(view)
+        view.findViewById<View>(R.id.donateGo).setOnClickListener {
+            buzz(VibrationEffect.EFFECT_TICK, 15)
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(DONATE_URL)))
+            } catch (_: Exception) {
+                android.widget.Toast.makeText(this, "Нет браузера", android.widget.Toast.LENGTH_SHORT).show()
+            }
+            d.dismiss()
+        }
+        view.findViewById<View>(R.id.donateLater).setOnClickListener { d.dismiss() }
+        d.show()
     }
 
     @Suppress("DEPRECATION") // adjustResize still handles the keyboard for this floating Dialog window.
@@ -473,9 +596,35 @@ class MainActivity : Activity() {
         return false
     }
 
+    private fun setupTelegram() {
+        tgSwitch = findViewById(R.id.tgSwitch)
+        tgSwitch.isChecked = FixVpnService.tgEnabled(this)
+        tgSwitch.setOnCheckedChangeListener { _, enabled ->
+            getSharedPreferences(FixVpnService.PREFS, MODE_PRIVATE).edit()
+                .putBoolean(FixVpnService.KEY_TG, enabled).apply()
+            if (enabled) {
+                if (!FixVpnService.running) {
+                    Toast.makeText(this, R.string.telegram_proxy_requires_vpn, Toast.LENGTH_LONG).show()
+                }
+                addProxyToTelegram()
+            } else {
+                Toast.makeText(this, R.string.telegram_proxy_disable_in_client, Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun enableTelegramProxy() {
+        if (tgSwitch.isChecked) addProxyToTelegram() else tgSwitch.isChecked = true
+    }
+
     /** Telegram reaches Fixer as an MTProto proxy; this link opens its "Connect proxy?" sheet. */
     private fun addProxyToTelegram() {
-        val link = TgBridge.link(TgBridge.parseSecret(FixVpnService.tgSecret(this)))
+        val link = try {
+            TgBridge.link(TgBridge.parseSecret(FixVpnService.tgSecret(this)))
+        } catch (_: IllegalArgumentException) {
+            Toast.makeText(this, R.string.telegram_proxy_bad_secret, Toast.LENGTH_LONG).show()
+            return
+        }
         val target = Intent(Intent.ACTION_VIEW, Uri.parse(link))
         try {
             if (packageManager.queryIntentActivities(target, PackageManager.MATCH_DEFAULT_ONLY).isNotEmpty()) {
@@ -487,9 +636,13 @@ class MainActivity : Activity() {
         Toast.makeText(this, R.string.telegram_proxy_no_handler, Toast.LENGTH_LONG).show()
     }
 
-    private fun showSettings() {
-        proxyHint.visibility = View.GONE
-        settingsScreen.show()
+    private fun showHelpIntro() {
+        if (resumed && hasWindowFocus() && !isFinishing && !isDestroyed) helpSpotlight.showIfNeeded()
+    }
+
+    private fun openHelpReport() {
+        val service = DiagnosticService.TELEGRAM.takeIf { FixVpnService.running && FixVpnService.tgError != null }
+        helpReport.open(service)
     }
 
     private fun render() {
@@ -504,8 +657,8 @@ class MainActivity : Activity() {
         if (next != look) {
             val previous = look
             look = next
+            if ((previous == Look.ON) != on) renderButtonAppearance()
             renderMascot(previous, next)
-            button.setBackgroundResource(if (on) R.drawable.btn_core_on else R.drawable.btn_core)
             status.setTextColor(getColor(if (on) R.color.accent else R.color.text_secondary))
             status.text = when (next) {
                 Look.ON -> "Подключено"
@@ -519,16 +672,6 @@ class MainActivity : Activity() {
             }
         }
 
-        if (!on) {
-            proxyHint.visibility = View.GONE
-        } else if (resumed && button.isShown) {
-            val prefs = getSharedPreferences(FixVpnService.PREFS, MODE_PRIVATE)
-            if (!prefs.getBoolean(KEY_PROXY_HINT_SHOWN, false)) {
-                proxyHint.visibility = View.VISIBLE
-                prefs.edit().putBoolean(KEY_PROXY_HINT_SHOWN, true).apply()
-            }
-        }
-
         val problem = when (next) {
             Look.ON -> listOfNotNull(FixVpnService.notice, FixVpnService.tgError?.let { "Telegram: $it" })
                 .joinToString("\n").takeIf { it.isNotEmpty() }
@@ -536,6 +679,7 @@ class MainActivity : Activity() {
             Look.OFF -> vpnError ?: note ?: interruptedVpnMessage()
         }
         val warnPrivateDns = problem == null && next != Look.CONNECTING && privateDnsBlocked
+        helpButton.isActivated = problem != null || warnPrivateDns
         hint.visibility = if (problem != null || warnPrivateDns) View.VISIBLE else View.GONE
         hint.text = when {
             problem != null -> getString(R.string.problem_diagnostics, problem)
@@ -543,7 +687,7 @@ class MainActivity : Activity() {
             else -> null
         }
         when {
-            problem != null -> hint.setOnClickListener { settingsScreen.diagnostics() }
+            problem != null -> hint.setOnClickListener { openHelpReport() }
             warnPrivateDns -> hint.setOnClickListener {
                 try {
                     startActivity(Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS))
@@ -555,6 +699,7 @@ class MainActivity : Activity() {
                 hint.isClickable = false
             }
         }
+        helpReport.vpnChanged()
     }
 
     private fun renderMascot(previous: Look?, next: Look) {
@@ -604,22 +749,22 @@ class MainActivity : Activity() {
     private var privateDnsBlocked = false
     private var updateCheckInProgress = false
     private var manualUpdateRequested = false
+    private var pendingManualUpdate = false
+    private var availableUpdate: Updater.Release? = null
 
     companion object {
         private const val REQ_VPN = 1
         private const val REQ_SAVE_REPORT = 3
         private const val STATE_REPORT_TO_SAVE = "report_to_save"
-        private const val KEY_PROXY_HINT_SHOWN = "proxy_hint_shown"
-        private const val KEY_UPDATE_LATER = "update_later"
-        private const val KEY_UPDATE_LATER_AT = "update_later_at"
-        private const val UPDATE_CHECK_MS = 6 * 3600_000L
-        private const val UPDATE_LATER_MS = 24 * 3600_000L
-
-        /** Per process: reopening the screen does not ask the server again. */
-        private var lastUpdateCheck = 0L
-
-        /** A release found while the screen was paused, shown when it is back. */
-        private var pendingUpdate: Updater.Release? = null
-        private val TELEGRAM_PACKAGES = listOf("org.telegram.messenger", "org.telegram.messenger.web", "org.thunderdog.challegram")
+        private const val STATE_VPN_CONSENT = "help_report_vpn_consent"
+        private const val STATE_VPN_CONSENT_HELP_ID = "help_report_vpn_consent_id"
+        private const val STATE_MANUAL_UPDATE = "manual_update_requested"
+        private const val ENTRY_OFFER_GAP_MS = 3600_000L
+        /** Release code and time of the last automatic offer; process-wide so recreation does not repeat it. */
+        private var lastEntryOffer: Pair<Int, Long>? = null
+        private const val AUTHOR_TG = "tg://resolve?domain=sanyavibecoder"
+        private const val REPORT_ADMIN = "sanyaromatic"
+        internal val TELEGRAM_PACKAGES = listOf("org.telegram.messenger", "org.telegram.messenger.web", "org.thunderdog.challegram")
+        private const val DONATE_URL = "https://pay.cloudtips.ru/p/03c080d5"
     }
 }

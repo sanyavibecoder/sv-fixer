@@ -38,14 +38,14 @@ object NetworkFacts {
         return link.isPrivateDnsActive && link.privateDnsServerName != null
     }
 
-    fun lines(context: Context): List<String> {
+    fun lines(context: Context, includeRoblox: Boolean = true): List<String> {
         val c = context.applicationContext
         val link = linkOf(c)
         val out = mutableListOf<String>()
         out += ReportFormat.line("oneui", oneUi())
         out += ReportFormat.line("soc", if (Build.VERSION.SDK_INT >= 31) Build.SOC_MODEL else UNKNOWN)
         out += ReportFormat.line("patch", Build.VERSION.SECURITY_PATCH)
-        out += ReportFormat.line("user_id", android.os.Process.myUid() / 100000)
+        out += ReportFormat.line("user_profile", if (android.os.Process.myUid() < 100000) "primary" else "secondary")
         out += ReportFormat.line("private_dns.active", if (Build.VERSION.SDK_INT >= 28 && link != null) link.isPrivateDnsActive else UNKNOWN)
         out += ReportFormat.line("private_dns.provider", if (Build.VERSION.SDK_INT >= 28 && link != null) dnsProvider(link.privateDnsServerName) else UNKNOWN)
         out += ReportFormat.line("net.ipv6", link?.let { hasGlobalIpv6(it) } ?: UNKNOWN)
@@ -54,9 +54,11 @@ object NetworkFacts {
         out += ReportFormat.line("battery.unrestricted", safe { c.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(c.packageName) })
         out += ReportFormat.line("battery.bg_restricted", if (Build.VERSION.SDK_INT >= 28) safe { c.getSystemService(ActivityManager::class.java).isBackgroundRestricted } else UNKNOWN)
         out += ReportFormat.line("standby_bucket", if (Build.VERSION.SDK_INT >= 28) safe { bucketName(c.getSystemService(UsageStatsManager::class.java).appStandbyBucket) } else UNKNOWN)
-        val roblox = try { c.packageManager.getPackageInfo(ROBLOX, 0) } catch (_: Exception) { null }
-        out += ReportFormat.line("roblox.version", roblox?.versionName ?: "none")
-        out += ReportFormat.line("roblox.installed", roblox != null)
+        if (includeRoblox) {
+            val roblox = try { c.packageManager.getPackageInfo(ROBLOX, 0) } catch (_: Exception) { null }
+            out += ReportFormat.line("roblox.version", roblox?.versionName ?: "none")
+            out += ReportFormat.line("roblox.installed", roblox != null)
+        }
         return out
     }
 
@@ -109,12 +111,64 @@ object NetworkFacts {
         val cm = c.getSystemService(ConnectivityManager::class.java)
         val active = cm.activeNetwork
         val activeCaps = active?.let { cm.getNetworkCapabilities(it) }
-        if (active != null && activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true) active
+        if (active != null && activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == false) active
         else networks(c).filter {
             !it.second.hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
                 it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
         }.maxByOrNull { if (it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) 1 else 0 }?.first
     } catch (_: Exception) { null }
+
+    internal data class HelpConnection(val state: HelpNetworkState, val transport: String = "unknown", val network: Network? = null) {
+        val validated: Any get() = when (state) {
+            HelpNetworkState.VALIDATED -> true
+            HelpNetworkState.UNVALIDATED -> false
+            else -> "unknown"
+        }
+    }
+
+    internal enum class HelpNetworkState { VALIDATED, UNVALIDATED, OFFLINE, UNKNOWN }
+
+    /** A VPN's validation flag describes the VPN, so use the capabilities of the physical network. */
+    @Suppress("DEPRECATION")
+    internal fun helpConnection(c: Context): HelpConnection = try {
+        val cm = c.getSystemService(ConnectivityManager::class.java)
+        val active = cm.activeNetwork
+        val caps = active?.let(cm::getNetworkCapabilities)
+        if (active != null && caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+            helpConnection(active, caps)
+        } else {
+            val visible = cm.allNetworks.map { it to cm.getNetworkCapabilities(it) }
+            val physical = visible.mapNotNull { (network, facts) ->
+                facts?.takeUnless { it.hasTransport(NetworkCapabilities.TRANSPORT_VPN) }?.let { network to it }
+            }
+            val transports = helpTransports.filter { (type, _) -> caps?.hasTransport(type) == true }
+            val eligible = physical.filter { (_, facts) ->
+                transports.isEmpty() || transports.any { (type, _) -> facts.hasTransport(type) }
+            }
+            val candidates = eligible.filter { it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) }
+                .ifEmpty { eligible }
+            val best = candidates.filter { it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }
+                .ifEmpty { candidates }.singleOrNull()
+            when {
+                best != null -> helpConnection(best.first, best.second)
+                active == null && physical.isEmpty() && visible.none { it.second == null } -> HelpConnection(HelpNetworkState.OFFLINE, "none")
+                else -> HelpConnection(HelpNetworkState.UNKNOWN)
+            }
+        }
+    } catch (_: RuntimeException) { HelpConnection(HelpNetworkState.UNKNOWN) }
+
+    private fun helpConnection(network: Network, caps: NetworkCapabilities): HelpConnection {
+        val state = if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) HelpNetworkState.VALIDATED
+        else HelpNetworkState.UNVALIDATED
+        val transport = helpTransports.firstOrNull { (type, _) -> caps.hasTransport(type) }?.second ?: "other"
+        return HelpConnection(state, transport, network)
+    }
+
+    private val helpTransports = listOf(
+        NetworkCapabilities.TRANSPORT_WIFI to "wifi",
+        NetworkCapabilities.TRANSPORT_CELLULAR to "cellular",
+        NetworkCapabilities.TRANSPORT_ETHERNET to "ethernet",
+    )
 
     /** Another VPN can only be told apart from ours while ours is down. */
     private fun otherVpn(c: Context): Any =

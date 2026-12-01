@@ -1,6 +1,5 @@
 package com.october.fixer
 
-import android.animation.ArgbEvaluator
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.Context
@@ -10,87 +9,47 @@ import android.graphics.Paint
 import android.util.AttributeSet
 import android.view.View
 import android.view.animation.LinearInterpolator
+import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.random.Random
 
 /**
- * A cloud of dots around the button; grey and slow when off, blue and faster when on.
- * The dots are drawn once into a hardware layer and the whole view is rotated, so spinning costs
- * the GPU a texture rotation instead of 140 circles redrawn on the CPU every frame.
+ * A blue glow and ring of particles around the main button. The hardware layer caches both so
+ * rotation only changes the transform.
  */
 class DotRingView @JvmOverloads constructor(context: Context, attrs: AttributeSet? = null) : View(context, attrs) {
 
-    private class Dot(val angle: Double, val radius: Float, val size: Float, val alpha: Int)
+    private class Dot(val x: Float, val y: Float, val radius: Float, val alpha: Int)
 
     private val density = resources.displayMetrics.density
-    private val rnd = Random(7)
-    private val dots = List(140) {
-        Dot(
-            angle = Math.toRadians(rnd.nextDouble() * 360),
-            radius = rnd.nextFloat(), // 0..1 across the band, mapped in onDraw
-            size = (0.8f + rnd.nextFloat() * 1.6f) * density,
-            alpha = 60 + rnd.nextInt(170),
-        )
-    }
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private var color = OFF
-    private var colorAnim: ValueAnimator? = null
+    private var dots = emptyList<Dot>()
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.rgb(0x5B, 0x9B, 0xFF) }
     private var spin: ObjectAnimator? = null
-    private var periodMs = PERIOD_OFF
-    private var spinPeriod = 0L
-    private var active = false // VPN on or connecting; the ring does not rotate when off
-    private var calm = false // the owner stopped idle animations after a while without interaction
+    private var motionEnabled = false
     private var shown = false
 
-    init {
-        setLayerType(LAYER_TYPE_HARDWARE, null)
-    }
-
-    fun setActive(on: Boolean) {
-        val target = if (on) ON else OFF
-        active = on
-        periodMs = if (on) PERIOD_ON else PERIOD_OFF
-        updateSpin()
-        if (target == color && colorAnim == null) return
-        colorAnim?.cancel()
-        colorAnim = ValueAnimator.ofObject(ArgbEvaluator(), color, target).apply {
-            duration = 600
-            addUpdateListener {
-                color = it.animatedValue as Int
-                invalidate() // the layer is re-rendered only during this short fade
-            }
-            addListener(object : android.animation.AnimatorListenerAdapter() {
-                override fun onAnimationEnd(a: android.animation.Animator) {
-                    colorAnim = null
-                }
-            })
-            start()
-        }
-    }
-
-    /** True stops the rotation (a still frame); false lets it run again when the ring is active and visible. */
-    fun setCalm(value: Boolean) {
-        calm = value
+    fun setMotionEnabled(enabled: Boolean) {
+        motionEnabled = enabled
         updateSpin()
     }
 
     private fun updateSpin() {
-        if (shown && active && !calm) {
-            if (spin == null || spinPeriod != periodMs) startSpin()
-        } else {
+        if (shown && motionEnabled) {
+            if (spin == null) startSpin()
+        } else if (spin != null) {
             spin?.cancel()
             spin = null
+            setLayerType(LAYER_TYPE_NONE, null)
         }
     }
 
     private fun startSpin() {
-        spin?.cancel()
-        spinPeriod = periodMs
+        setLayerType(LAYER_TYPE_HARDWARE, null)
         val from = rotation % 360f
         spin = ObjectAnimator.ofFloat(this, ROTATION, from, from + 360f).apply {
-            duration = periodMs
+            duration = 36_000L
             interpolator = LinearInterpolator()
             repeatCount = ValueAnimator.INFINITE
             start()
@@ -99,28 +58,43 @@ class DotRingView @JvmOverloads constructor(context: Context, attrs: AttributeSe
 
     override fun onVisibilityAggregated(isVisible: Boolean) {
         super.onVisibilityAggregated(isVisible)
-        // nothing animates while the app is in the background
         shown = isVisible
         updateSpin()
     }
 
-    override fun onDraw(canvas: Canvas) {
-        val cx = width / 2f
-        val cy = height / 2f
-        val outer = min(cx, cy)
-        val inner = outer * 0.70f
-        paint.color = color
-        for (d in dots) {
-            val r = inner + (outer - inner) * d.radius
-            paint.alpha = d.alpha
-            canvas.drawCircle(cx + (r * cos(d.angle)).toFloat(), cy + (r * sin(d.angle)).toFloat(), d.size, paint)
+    override fun onDetachedFromWindow() {
+        shown = false
+        updateSpin()
+        super.onDetachedFromWindow()
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        val centerX = w / 2f
+        val centerY = h / 2f
+        val outer = (min(centerX, centerY) - 4 * density).coerceAtLeast(0f)
+        val innerFraction = 0.55f
+        val fullAlphaFraction = 0.82f
+        val random = Random(7)
+        dots = List(80) {
+            val angle = random.nextDouble() * 2 * PI
+            val radialFraction = innerFraction + (1f - innerFraction) * random.nextFloat()
+            val distance = outer * radialFraction
+            val fade = ((radialFraction - innerFraction) / (fullAlphaFraction - innerFraction)).coerceIn(0f, 1f)
+            val opacity = fade * fade * (3f - 2f * fade)
+            Dot(
+                x = centerX + distance * cos(angle).toFloat(),
+                y = centerY + distance * sin(angle).toFloat(),
+                radius = (0.6f + random.nextFloat() * 0.85f) * density,
+                alpha = ((60 + random.nextInt(170)) * opacity).toInt(),
+            )
         }
     }
 
-    private companion object {
-        const val PERIOD_OFF = 40_000L
-        const val PERIOD_ON = 7_000L
-        val OFF = Color.rgb(0x8A, 0x8A, 0x90)
-        val ON = Color.rgb(0x5B, 0x9B, 0xFF)
+    override fun onDraw(canvas: Canvas) {
+        for (dot in dots) {
+            paint.alpha = dot.alpha
+            canvas.drawCircle(dot.x, dot.y, dot.radius, paint)
+        }
     }
 }

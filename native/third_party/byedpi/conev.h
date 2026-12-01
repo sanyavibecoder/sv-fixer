@@ -23,11 +23,15 @@
     
     #ifndef NOEPOLL
         #include <sys/epoll.h>
-        #define POLLIN EPOLLIN
-        #define POLLOUT EPOLLOUT
-        #define POLLERR EPOLLERR
-        #define POLLHUP EPOLLHUP
-        #define POLLRDHUP EPOLLRDHUP
+        #ifndef POLLIN
+            #define POLLIN EPOLLIN
+            #define POLLOUT EPOLLOUT
+            #define POLLERR EPOLLERR
+            #define POLLHUP EPOLLHUP
+        #endif
+        #ifndef POLLRDHUP
+            #define POLLRDHUP EPOLLRDHUP
+        #endif
     #else
         #include <sys/poll.h>
     #endif
@@ -56,6 +60,7 @@ typedef int (*evcb_t)(struct poolhd *, struct eval *, int);
 
 struct buffer {
     size_t size;
+    size_t capacity;
     unsigned int offset;
     ssize_t lock;
     struct buffer *next;
@@ -94,6 +99,29 @@ struct eval {
     const char *restore_orig;
     size_t restore_orig_len;
     unsigned int part_sent;
+
+#ifdef FIXER_YOUTUBE_STATS
+    struct youtube_hello *youtube_hello;
+    int youtube_sni;
+    bool youtube_sni_checked;
+    bool youtube_media_peek_waiting;
+    uint64_t youtube_media_mismatch_mask;
+    bool youtube_eligible;
+    bool youtube_dns;
+    unsigned int youtube_user_timeout_ms;
+    bool youtube_connect_done;
+    bool youtube_tcp_connected;
+    uint64_t youtube_connected_sample;
+    uint64_t youtube_rx_sample;
+    bool youtube_api_seen;
+    bool youtube_api_ended;
+    uint64_t youtube_api_sample;
+    uint64_t youtube_api_rx_sample;
+    uint64_t video_response_at_ns;
+    struct eval *video_response_next, *video_response_prev;
+    unsigned int video_response_written;
+    bool video_response_tls;
+#endif
 };
 
 struct poolhd {
@@ -111,6 +139,10 @@ struct poolhd {
     bool brk;
     
     struct eval *tv_start, *tv_end;
+#ifdef FIXER_YOUTUBE_STATS
+    struct eval *video_response_timer;
+    struct eval *video_response_head, *video_response_tail;
+#endif
     struct buffer *root_buff;
     int buff_count;
 };

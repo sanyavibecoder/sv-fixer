@@ -30,13 +30,13 @@ class RobloxCatalogTest {
         assertEquals(RobloxCatalog.Place(123, "Example", "Maker"), places.single())
     }
 
-    @Test fun parsesOmniSearchFixture() {
+    @Test fun parsesRealOmniSearchResponse() {
         val json = javaClass.getResourceAsStream("/omni-search.json")!!.bufferedReader(Charsets.UTF_8).use { it.readText() }
         val places = RobloxCatalog.parseSearch(json)
         assertTrue(places.isNotEmpty())
         assertTrue(places.first().id > 0)
         assertTrue(places.first().name.isNotBlank())
-        assertEquals(RobloxCatalog.Place(142823291L, "Murder Mystery 2", "Example Studio"), places.first())
+        assertEquals(RobloxCatalog.Place(142823291L, "Murder Mystery 2", "Nikilis"), places.first())
     }
 
     @Test fun iconsAreMatchedByPlaceAndRestrictedToRobloxCdn() {

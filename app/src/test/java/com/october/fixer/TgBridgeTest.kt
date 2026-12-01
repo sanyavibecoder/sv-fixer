@@ -3,6 +3,7 @@ package com.october.fixer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.SocketTimeoutException
@@ -12,6 +13,15 @@ import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 class TgBridgeTest {
+    @Test fun proxySecretRequiresExactlySixteenHexBytes() {
+        val hex = "00112233445566778899aAbBcCdDeEfF"
+        assertEquals(16, TgBridge.parseSecret(hex).size)
+        assertTrue(TgBridge.link(TgBridge.parseSecret(hex)).endsWith("dd${hex.lowercase()}"))
+        for (invalid in listOf("aa", hex + "0", hex.dropLast(2) + "zz", hex.dropLast(2) + "-1")) {
+            assertThrows(IllegalArgumentException::class.java) { TgBridge.parseSecret(invalid) }
+        }
+    }
+
     @Test fun workerDomainUsesItsExactManagedHostname() {
         assertEquals("my-proxy.my-account.workers.dev", TgBridge.workerHost("my-proxy.my-account.workers.dev"))
         assertEquals("tg.example.org", TgBridge.workerHost("example.org"))

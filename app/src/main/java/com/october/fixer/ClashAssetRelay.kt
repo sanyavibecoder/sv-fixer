@@ -14,7 +14,9 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /** Local TCP endpoint for byedpi's one Clash CDN route. The game owns the inner TLS session. */
-internal class ClashAssetRelay(private val relayHost: String, private val onRelayResult: (String) -> Unit) : Closeable {
+internal class ClashAssetRelay(
+    private val relayHost: String, private val dnsStats: DnsStats.Session, private val onRelayResult: (String) -> Unit,
+) : Closeable {
     private val listener = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
     private val clients = ConcurrentHashMap.newKeySet<Socket>()
     private val workers = ThreadPoolExecutor(0, 8, 20L, TimeUnit.SECONDS, SynchronousQueue())
@@ -51,17 +53,17 @@ internal class ClashAssetRelay(private val relayHost: String, private val onRela
             TgBridge.Ws.connectTls(relayHost, "/clash-assets")
         } catch (e: Exception) {
             retryAt = SystemClock.elapsedRealtime() + 15_000
-            DnsStats.count("clash_relay_fail")
+            dnsStats.count("clash_relay_fail")
             if (!listener.isClosed) onRelayResult(TgBridge.relayFailure(e))
             null
         }
         if (ws == null) {
-            DnsStats.count("clash_relay_fallback")
+            dnsStats.count("clash_relay_fallback")
             transferDirect(client)
             return
         }
         ws.use {
-            DnsStats.count("clash_relay_ok")
+            dnsStats.count("clash_relay_ok")
             val uploadEnded = upload(client, ws) { data, size -> ws.send(data, 0, size) }
             val out = client.getOutputStream()
             var received = false
